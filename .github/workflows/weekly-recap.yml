@@ -1,0 +1,25 @@
+name: Weekly league recap
+
+on:
+  schedule:
+    - cron: "0 13 * * 2"   # Tuesdays 13:00 UTC (8-9am Eastern), after Monday Night Football
+  workflow_dispatch:
+    inputs:
+      week:
+        description: "Force a specific week (optional)"
+        required: false
+
+jobs:
+  recap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - run: python league_recap.py
+        env:
+          SLEEPER_LEAGUE_ID: ${{ secrets.SLEEPER_LEAGUE_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          WEEK: ${{ github.event.inputs.week }}
