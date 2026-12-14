@@ -1,6 +1,3 @@
-Python
-League recap
- · PY
 """Weekly Sleeper fantasy football recap -> Discord webhook.
  
 Env vars:
