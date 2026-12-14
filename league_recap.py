@@ -120,9 +120,12 @@ def head_to_head_games(last_week):
     return games
 
 
-def seed_teams(rosters, games):
-    """Order teams by wins, then head-to-head win % among the tied teams,
-    then total points scored in those head-to-head games, then overall points for."""
+def seed_teams(rosters, games, names=None):
+    """Order teams by wins, then break ties:
+      - 2-team tie: head-to-head record, then points in their head-to-head games, then total PF
+      - 3+ team tie: record in games among the tied teams, then total PF
+    Tie details are printed to the run log (not posted to Discord)."""
+    names = names or {}
     by_wins = defaultdict(list)
     for r in rosters:
         s = r["settings"]
@@ -150,12 +153,24 @@ def seed_teams(rosters, games):
                         h2h_wins[a] += 0.5
                         h2h_wins[b] += 0.5
 
-            def tiebreak_key(r):
+            def pct(r):
                 rid = r["roster_id"]
-                pct = h2h_wins[rid] / h2h_games[rid] if h2h_games[rid] else 0
-                return (pct, h2h_pts[rid], total_pts(r))
+                return h2h_wins[rid] / h2h_games[rid] if h2h_games[rid] else 0
 
-            group.sort(key=tiebreak_key, reverse=True)
+            if len(group) == 2:
+                key = lambda r: (pct(r), h2h_pts[r["roster_id"]], total_pts(r))
+            else:
+                key = lambda r: (pct(r), total_pts(r))
+            group.sort(key=key, reverse=True)
+
+            print(f"Tie at {wins:g} wins ({len(group)} teams), in seed order:")
+            for r in group:
+                rid = r["roster_id"]
+                print(
+                    f"  {names.get(rid, rid)}: h2h {h2h_wins[rid]:g}-"
+                    f"{h2h_games[rid] - h2h_wins[rid]:g}, "
+                    f"h2h pts {h2h_pts[rid]:.2f}, PF {total_pts(r):.2f}"
+                )
         ordered.extend(group)
     return ordered
 
@@ -181,7 +196,7 @@ def build_recap(week):
     league = get(f"/league/{LEAGUE_ID}")
     playoff_start = (league.get("settings") or {}).get("playoff_week_start") or 15
     last_reg_week = min(week, playoff_start - 1)  # regular-season games only
-    standings = seed_teams(rosters, head_to_head_games(last_reg_week))
+    standings = seed_teams(rosters, head_to_head_games(last_reg_week), names)
 
     def standing_line(seed, r):
         s = r["settings"]
