@@ -219,18 +219,142 @@ def build_recap(week):
     return "\n".join(lines)
 
 
-def post_to_discord(week, text):
-    payload = {
-        "embeds": [
-            {
-                "title": f"🏈 Week {week} League Recap",
-                "description": text[:4000],  # embed description limit is 4096
-                "color": 0x1F8B4C,
-            }
-        ]
-    }
-    r = requests.post(os.environ["DISCORD_WEBHOOK_URL"], json=payload, timeout=20)
+def round_weeks(r, total_rounds, start, round_type):
+    """Fantasy weeks that make up playoff round r.
+    Sleeper round types: 0 = one week per round, 1 = two-week championship,
+    2 = two weeks for every round."""
+    if round_type == 2:
+        first = start + 2 * (r - 1)
+        return [first, first + 1]
+    if round_type == 1 and r == total_rounds:
+        first = start + r - 1
+        return [first, first + 1]
+    return [start + r - 1]
+
+
+def round_title(r, last_round):
+    return {0: "Finals", 1: "Semifinals", 2: "Quarterfinals"}.get(last_round - r, f"Round {r}")
+
+
+def check_seeding(winners, seeds, playoff_teams):
+    """Warn (in the run log) if Sleeper's round-1 matchups don't match the
+    league's own tiebreaker seeding, e.g. 1v8, 4v5, 2v7, 3v6 for 8 teams."""
+    r1 = [m for m in winners if m["r"] == 1 and m.get("t1") and m.get("t2")]
+    n = len(r1) * 2
+    if not playoff_teams or n != playoff_teams:
+        return
+    expected = {frozenset((i, n + 1 - i)) for i in range(1, n // 2 + 1)}
+    actual = {frozenset((seeds.get(m["t1"]), seeds.get(m["t2"]))) for m in r1}
+    if actual != expected:
+        fmt = lambda s: sorted(tuple(sorted(p, key=lambda x: (x is None, x))) for p in s)
+        print("WARNING: Sleeper's round-1 matchups don't match the league's tiebreaker seeding.")
+        print(f"  Sleeper has (by our seeds): {fmt(actual)}")
+        print(f"  Expected:                   {fmt(expected)}")
+
+
+def build_bracket_embeds(week, league, names, rosters):
+    """Discord embeds for The Mikki (winners bracket) and The Luedtke (loser bowl)."""
+    settings = league.get("settings") or {}
+    start = settings.get("playoff_week_start") or 15
+    round_type = settings.get("playoff_round_type") or 0
+
+    winners = get(f"/league/{LEAGUE_ID}/winners_bracket") or []
+    losers = get(f"/league/{LEAGUE_ID}/losers_bracket") or []
+    if not winners:
+        return None
+
+    standings = seed_teams(rosters, head_to_head_games(start - 1), names)
+    seeds = {r["roster_id"]: i for i, r in enumerate(standings, 1)}
+    check_seeding(winners, seeds, settings.get("playoff_teams"))
+
+    # Playoff points by week, for rounds that have been played
+    points = {}
+    for wk in range(start, week + 1):
+        points[wk] = {
+            m["roster_id"]: m.get("points") or 0
+            for m in get(f"/league/{LEAGUE_ID}/matchups/{wk}")
+        }
+    total_rounds = max(m["r"] for m in winners)
+
+    def label(rid):
+        if rid is None:
+            return "TBD"
+        seed = seeds.get(rid)
+        name = names.get(rid, f"Team {rid}")
+        return f"({seed}) {name}" if seed else name
+
+    def score(rid, r):
+        return sum(
+            points.get(wk, {}).get(rid, 0)
+            for wk in round_weeks(r, total_rounds, start, round_type)
+        )
+
+    def prefix(m, is_winners):
+        p = m.get("p")
+        if p == 1:
+            return "🏆 Championship: " if is_winners else "Final: "
+        if p == 3:
+            return "🥉 3rd place: "
+        if p:
+            return f"Place {p}: "
+        return ""
+
+    def match_line(m):
+        t1, t2, w = m.get("t1"), m.get("t2"), m.get("w")
+        a, b = label(t1), label(t2)
+        if w is not None and t1 is not None and t2 is not None:
+            s1, s2 = score(t1, m["r"]), score(t2, m["r"])
+            if w == t1:
+                return f"**{a}** {s1:.2f} def. {b} {s2:.2f}"
+            return f"**{b}** {s2:.2f} def. {a} {s1:.2f}"
+        return f"{a} vs {b}"
+
+    def render(matches, is_winners):
+        by_round = defaultdict(list)
+        for m in matches:
+            by_round[m["r"]].append(m)
+        last_round = max(by_round)
+        lines = []
+        for r in sorted(by_round):
+            lines.append(f"**{round_title(r, last_round)}**")
+            for m in sorted(by_round[r], key=lambda m: (m.get("p") or 99, m["m"])):
+                lines.append(prefix(m, is_winners) + match_line(m))
+            lines.append("")
+        return lines
+
+    mikki = render(winners, True)
+    final = next((m for m in winners if m.get("p") == 1 and m.get("w") is not None), None)
+    if final:
+        mikki.append(f"👑 **Champion: {names.get(final['w'], final['w'])}**")
+
+    footer = {"text": f"Through week {week}"}
+    embeds = [{
+        "title": "🏆 The Mikki",
+        "description": "\n".join(mikki).strip()[:4000],
+        "color": 0xF1C40F,
+        "footer": footer,
+    }]
+    if losers:
+        embeds.append({
+            "title": "🚽 The Luedtke",
+            "description": "\n".join(render(losers, False)).strip()[:4000],
+            "color": 0x8B5A2B,
+            "footer": footer,
+        })
+    return embeds
+
+
+def post_embeds(embeds):
+    r = requests.post(os.environ["DISCORD_WEBHOOK_URL"], json={"embeds": embeds}, timeout=20)
     r.raise_for_status()
+
+
+def post_to_discord(week, text):
+    post_embeds([{
+        "title": f"🏈 Week {week} League Recap",
+        "description": text[:4000],  # embed description limit is 4096
+        "color": 0x1F8B4C,
+    }])
 
 
 def find_week():
@@ -259,6 +383,25 @@ def main():
     if week is None:
         print("No week with scores found; skipping.")
         return
+
+    league = get(f"/league/{LEAGUE_ID}")
+    playoff_start = (league.get("settings") or {}).get("playoff_week_start") or 15
+
+    if week >= playoff_start - 1:
+        # Regular season is over: post the playoff brackets instead of the weekly recap.
+        names, rosters = load_teams()
+        embeds = build_bracket_embeds(week, league, names, rosters)
+        if embeds is None:
+            print("Sleeper's playoff bracket isn't available yet; skipping.")
+            return
+        if DRY_RUN:
+            for e in embeds:
+                print(f"{e['title']}\n\n{e['description']}\n")
+        else:
+            post_embeds(embeds)
+            print(f"Posted playoff brackets through week {week}.")
+        return
+
     recap = build_recap(week)
     if recap is None:
         print(f"No scores found for week {week}; skipping.")
@@ -268,6 +411,10 @@ def main():
     else:
         post_to_discord(week, recap)
         print(f"Posted week {week} recap.")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
 
 
 if __name__ == "__main__":
