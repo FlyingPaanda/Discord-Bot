@@ -2,9 +2,15 @@ name: Weekly league recap
 
 on:
   schedule:
-    - cron: "0 13 * * 2"   # Tuesdays 13:00 UTC (8-9am Eastern), after Monday Night Football
+    - cron: "0 13 * * 2"   # Tuesdays 13:00 UTC (8am Eastern): Winner/Weenie recap, weeks 1-14
+    - cron: "0 13 * * 4"   # Thursdays 13:00 UTC (8am Eastern): playoff brackets, from week 15 on
   workflow_dispatch:
     inputs:
+      mode:
+        description: "What to post"
+        type: choice
+        options: [auto, recap, bracket]
+        default: auto
       week:
         description: "Force a specific week (optional)"
         required: false
@@ -17,10 +23,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests
+      - run: pip install requests pillow
       - run: python league_recap.py
         env:
           SLEEPER_LEAGUE_ID: ${{ secrets.SLEEPER_LEAGUE_ID }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           WEEK: ${{ github.event.inputs.week }}
+          MODE: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.mode || 'auto') || (github.event.schedule == '0 13 * * 4' && 'bracket' || 'recap') }}
