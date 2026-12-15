@@ -6,7 +6,7 @@ Env vars:
   ANTHROPIC_API_KEY    (optional) enables a fresh AI-written blurb every week;
                        without it, a random pre-written blurb is used
   WEEK                 (optional) force a specific week, e.g. 7
-  MODE                 (optional) recap | bracket | auto (default auto)
+  MODE                 (optional) recap | bracket | champion | auto (default auto)
   DRY_RUN              (optional) set to 1 to print instead of posting
 """
 import io
@@ -15,6 +15,7 @@ import os
 import random
 import sys
 from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 
@@ -23,6 +24,8 @@ LEAGUE_ID = os.environ["SLEEPER_LEAGUE_ID"]
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
 # recap = Winner/Weenie recap, bracket = playoff brackets, auto = pick based on the calendar
 MODE = (os.environ.get("MODE") or "auto").lower()
+# True when GitHub started the run on its schedule (as opposed to a manual run)
+SCHEDULED = (os.environ.get("SCHEDULED") or "").lower() == "true"
 MODEL = "claude-haiku-5-5"
 PLAYOFF_SPOTS = 8  # top 8 are "Seeking the Mikki"; everyone below is "Luedtke Bound"
 
@@ -271,6 +274,92 @@ def check_seeding(winners, seeds, playoff_teams):
         print(f"  Expected:                   {fmt(expected)}")
 
 
+def build_consolation(winners, label, score, seeds, week, total_rounds, start, round_type):
+    """The Mikki's consolation bracket for the quarterfinal losers.
+
+    Losers of the two quarterfinals feeding one semifinal (1v8 + 4v5) meet in one game;
+    losers of the other two (2v7 + 3v6) meet in the other. Those winners play for 5th,
+    those losers play for 7th. Games are scored from each team's weekly points, so
+    this works whether or not Sleeper tracks these games itself."""
+    qf = sorted([m for m in winners if m["r"] == 1 and not m.get("p")], key=lambda m: m["m"])
+    if len(qf) != 4:
+        return None
+    by_id = {m["m"]: m for m in qf}
+
+    # group the quarterfinals by the semifinal they feed (falls back to bracket order)
+    groups = None
+    sf = sorted([m for m in winners if m["r"] == 2 and not m.get("p")], key=lambda m: m["m"])
+    if len(sf) == 2:
+        g = [sorted(x for x in [(m.get("t1_from") or {}).get("w"), (m.get("t2_from") or {}).get("w")] if x)
+             for m in sf]
+        if all(len(x) == 2 and all(i in by_id for i in x) for x in g) and len({i for x in g for i in x}) == 4:
+            groups = [[by_id[i] for i in x] for x in g]
+    if groups is None:
+        groups = [qf[:2], qf[2:]]
+
+    def loser(m):
+        if m.get("l") is not None:
+            return m["l"]
+        w, t1, t2 = m.get("w"), m.get("t1"), m.get("t2")
+        if w is not None and t1 is not None and t2 is not None:
+            return t2 if w == t1 else t1
+        return None
+
+    def short(rid):
+        return f"({seeds[rid]})" if rid in seeds else "?"
+
+    def loser_slot(m):
+        rid = loser(m)
+        if rid is not None:
+            return label(rid), rid
+        if m.get("t1") and m.get("t2"):
+            return f"Loser of {short(m['t1'])} v {short(m['t2'])}", None
+        return "TBD", None
+
+    def round_done(r):
+        return round_weeks(r, total_rounds, start, round_type)[-1] <= week
+
+    def game(mid, r, title, a, b, col, row):
+        (la, ra), (lb, rb) = a, b
+        decided = False
+        sa = sb = None
+        winner = None
+        if ra is not None and rb is not None and round_done(r):
+            sa, sb = score(ra, r), score(rb, r)
+            if sa or sb:  # both zero means no points were recorded, so don't guess
+                decided = True
+                if sa != sb:
+                    winner = 0 if sa > sb else 1
+                else:  # exact tie: higher seed advances
+                    winner = 0 if seeds.get(ra, 99) <= seeds.get(rb, 99) else 1
+        return {
+            "m": mid, "r": r, "p": None, "place": None, "title": title,
+            "teams": [la, lb], "scores": [sa, sb] if decided else [None, None],
+            "winner": winner, "feeds": [None, None], "rids": [ra, rb],
+            "col": col, "row": row,
+        }
+
+    c1 = game("c1", 2, "Consolation 1", loser_slot(groups[0][0]), loser_slot(groups[0][1]), 0, 0)
+    c2 = game("c2", 2, "Consolation 2", loser_slot(groups[1][0]), loser_slot(groups[1][1]), 0, 1)
+
+    def advance(g, which, text):
+        if g["winner"] is None:
+            return text, None
+        i = g["winner"] if which == "w" else 1 - g["winner"]
+        rid = g["rids"][i]
+        return label(rid), rid
+
+    g5 = game("c5", 3, "5th place game",
+              advance(c1, "w", "Winner: Consolation 1"), advance(c2, "w", "Winner: Consolation 2"), 1, 0)
+    g7 = game("c7", 3, "7th place game",
+              advance(c1, "l", "Loser: Consolation 1"), advance(c2, "l", "Loser: Consolation 2"), 1, 1)
+
+    return {
+        "nodes": [c1, c2, g5, g7],
+        "links": [("c1", "c5"), ("c2", "c5"), ("c1", "c7"), ("c2", "c7")],
+    }
+
+
 def prepare_bracket(week, league, names, rosters):
     """Load Sleeper's brackets and turn them into drawable data (None if not ready)."""
     settings = league.get("settings") or {}
@@ -297,6 +386,7 @@ def prepare_bracket(week, league, names, rosters):
             for m in get(f"/league/{LEAGUE_ID}/matchups/{wk}")
         }
     total_rounds = max(m["r"] for m in winners)
+    final_week = round_weeks(total_rounds, total_rounds, start, round_type)[-1]
 
     def label(rid):
         if rid is None:
@@ -329,12 +419,38 @@ def prepare_bracket(week, league, names, rosters):
             })
         return out
 
+    consolation = build_consolation(winners, label, score, seeds, week, total_rounds, start, round_type)
+    # we draw the 5th/7th place games ourselves, so ignore any Sleeper placement games below 3rd
+    main_matches = [m for m in winners if not (consolation and (m.get("p") or 0) >= 5)]
+
     final = next((m for m in winners if m.get("p") == 1 and m.get("w") is not None), None)
     champion = names.get(final["w"], f"Team {final['w']}") if final else None
 
+    champion_info = None
+    if final:
+        t1, t2 = final.get("t1"), final.get("t2")
+        champ_id = final["w"]
+        runner_id = final.get("l") or (t2 if champ_id == t1 else t1)
+        third = next((m for m in winners if m.get("p") == 3 and m.get("w") is not None), None)
+        champion_info = {
+            "champion": names.get(champ_id, f"Team {champ_id}"),
+            "runner_up": names.get(runner_id, f"Team {runner_id}"),
+            "champ_score": score(champ_id, final["r"]),
+            "runner_score": score(runner_id, final["r"]),
+            "third": names.get(third["w"], f"Team {third['w']}") if third else None,
+            "season": league.get("season"),
+        }
+
     data = {
         "week": week,
-        "mikki": {"nodes": to_nodes(winners, 0), "champion": champion, "subtitle": None},
+        "final_week": final_week,
+        "champion_info": champion_info,
+        "mikki": {
+            "nodes": to_nodes(main_matches, 0),
+            "champion": champion,
+            "subtitle": None,
+            "consolation": consolation,
+        },
         "luedtke": None,
     }
     if losers:
@@ -345,11 +461,27 @@ def prepare_bracket(week, league, names, rosters):
             "nodes": to_nodes(losers, playoff_teams),  # Sleeper's 1st/3rd become 9th/11th
             "champion": None,
             "subtitle": subtitle,
+            "consolation": None,
         }
     return data
 
 
 # ---------- text fallback (used if image rendering fails) ----------
+
+def _text_line(n, is_winners):
+    lbl = n.get("title") or place_label(n, is_winners)
+    a, b = n["teams"]
+    if n["winner"] is None:
+        body = f"{a} vs {b}"
+    else:
+        s1, s2 = n["scores"]
+        body = (
+            f"**{a}** {s1:.2f} def. {b} {s2:.2f}"
+            if n["winner"] == 0
+            else f"**{b}** {s2:.2f} def. {a} {s1:.2f}"
+        )
+    return (f"{lbl}: " if lbl else "") + body
+
 
 def render_bracket_text(bracket, is_winners):
     by_round = defaultdict(list)
@@ -360,18 +492,13 @@ def render_bracket_text(bracket, is_winners):
     for r in sorted(by_round):
         lines.append(f"**{round_title(r, last) if is_winners else f'Round {r}'}**")
         for n in sorted(by_round[r], key=lambda n: (n["p"] or 99, n["m"])):
-            lbl = place_label(n, is_winners)
-            a, b = n["teams"]
-            if n["winner"] is None:
-                body = f"{a} vs {b}"
-            else:
-                s1, s2 = n["scores"]
-                body = (
-                    f"**{a}** {s1:.2f} def. {b} {s2:.2f}"
-                    if n["winner"] == 0
-                    else f"**{b}** {s2:.2f} def. {a} {s1:.2f}"
-                )
-            lines.append((f"{lbl}: " if lbl else "") + body)
+            lines.append(_text_line(n, is_winners))
+        lines.append("")
+    cons = bracket.get("consolation")
+    if cons:
+        lines.append("**Consolation bracket (places 5\u20138)**")
+        for n in cons["nodes"]:
+            lines.append(_text_line(n, is_winners))
         lines.append("")
     return lines
 
@@ -425,7 +552,7 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
     from PIL import Image, ImageDraw
 
     S = 2  # draw at 2x so text and lines stay crisp
-    BOX_W, ROW_H, COL_GAP, SLOT_H = 340, 34, 72, 108
+    BOX_W, ROW_H, COL_GAP, SLOT_H = 368, 34, 72, 108
     BOX_H = ROW_H * 2
     MARGIN, HEADER_H, LABEL_H, FOOTER_H, CH_W = 40, 124, 24, 44, 260
     BG, PANEL, BORDER = (43, 45, 49), (30, 31, 34), (86, 89, 97)
@@ -433,6 +560,8 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
     WIN_BG = tuple(int(PANEL[i] * 0.72 + accent[i] * 0.28) for i in range(3))
 
     nodes = bracket["nodes"]
+    cons = bracket.get("consolation")
+    cons_nodes = cons["nodes"] if cons else []
     main = [n for n in nodes if not n["p"] or n["p"] == 1]
     extra = sorted([n for n in nodes if n["p"] and n["p"] != 1], key=lambda n: n["p"])
     rounds = sorted({n["r"] for n in main})
@@ -456,9 +585,19 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
 
     final_col = len(rounds) - 1
     bottom = max(y for _, y in pos.values()) + BOX_H
-    for i, n in enumerate(extra):  # placement games stack under the final
+    for i, n in enumerate(extra):  # placement games (e.g. 3rd place) stack under the final
         pos[n["m"]] = (final_col, bottom + 56 + LABEL_H + i * (BOX_H + 52 + LABEL_H))
     bottom = max(y for _, y in pos.values()) + BOX_H
+
+    cons_head_y = None
+    if cons_nodes:  # consolation section sits below the main bracket
+        cons_head_y = bottom + 50
+        cons_top = cons_head_y + 22 + LABEL_H
+        cons_row = BOX_H + LABEL_H + 34
+        for n in cons_nodes:
+            pos[n["m"]] = (n["col"], cons_top + n["row"] * cons_row)
+        links += cons["links"]
+        bottom = max(y for _, y in pos.values()) + BOX_H
 
     champ_name = bracket.get("champion") if is_winners else None
     cols = len(rounds)
@@ -472,7 +611,7 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
     d = ImageDraw.Draw(img)
     f_title, f_sub = _font(sc(34), True), _font(sc(17))
     f_head, f_label = _font(sc(16), True), _font(sc(15), True)
-    f_row, f_bold, f_foot = _font(sc(17)), _font(sc(17), True), _font(sc(14))
+    f_row, f_bold = _font(sc(17)), _font(sc(17), True)
 
     def put(x, y, text, font, fill, anchor="la"):
         try:
@@ -501,6 +640,11 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
             head = "Placement games" if i == cols - 1 else f"Round {i + 1}"
         put(col_x(i), HEADER_H - 4, head.upper(), f_head, MUTED, "ls")
 
+    if cons_head_y is not None:
+        put(MARGIN, y0 + cons_head_y, "CONSOLATION BRACKET  \u00b7  PLACES 5\u20138", f_head, MUTED, "ls")
+        d.line([sc(MARGIN), sc(y0 + cons_head_y + 10), sc(width - MARGIN), sc(y0 + cons_head_y + 10)],
+               fill=BORDER, width=sc(1))
+
     # connectors (drawn first so boxes sit on top)
     for f, t in links:
         (fc, fy), (tc, ty) = pos[f], pos[t]
@@ -511,10 +655,10 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
                fill=BORDER, width=sc(2), joint="curve")
 
     # match boxes
-    for n in nodes:
+    for n in nodes + cons_nodes:
         c, y = pos[n["m"]]
         x, top = col_x(c), y0 + y
-        lbl = place_label(n, is_winners)
+        lbl = n.get("title") or place_label(n, is_winners)
         if lbl:
             put(x, top - 6, lbl.upper(), f_label, accent, "ls")
         d.rounded_rectangle([sc(x), sc(top), sc(x + BOX_W), sc(top + BOX_H)],
@@ -527,7 +671,8 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
                 d.rounded_rectangle([sc(x + 3), sc(ry + 3), sc(x + BOX_W - 3), sc(ry + ROW_H - 3)],
                                     radius=sc(5), fill=WIN_BG)
             name = n["teams"][i]
-            color = MUTED if (lost or name == "TBD") else TEXT
+            placeholder = name == "TBD" or name.startswith(("Loser", "Winner"))
+            color = MUTED if (lost or placeholder) else TEXT
             font = f_bold if won else f_row
             score = n["scores"][i]
             score_txt = f"{score:.2f}" if score is not None else ""
@@ -590,6 +735,9 @@ def post_brackets(week, league, names, rosters):
     if data is None:
         print("Sleeper's playoff bracket isn't available yet; skipping.")
         return
+    if SCHEDULED and week >= data["final_week"]:
+        print("The playoffs are over; skipping the bracket (the champion post covers it).")
+        return
 
     footer = {"text": f"Through week {week}"}
     try:
@@ -623,6 +771,236 @@ def post_brackets(week, league, names, rosters):
     else:
         post_embeds(embeds)
         print(f"Posted text playoff bracket through week {week}.")
+
+
+# ---------- championship message + trophy ----------
+
+FALLBACK_CHAMPION_BLURBS = [
+    "All hail {c}! After a season of grinding, {c} took down {r} in the final and now owns The Mikki. "
+    "Everyone else gets to watch from the cheap seats.",
+    "{c} just walked into The Mikki and took the keys. {r} gave it a fight, but the trophy has a new home. "
+    "Bow down.",
+    "It's official: {c} is the champion of The Mikki. {r}, you were close. Close only counts in horseshoes "
+    "and hand grenades.",
+    "{c} brought the heat all the way through the playoffs and left {r} with nothing but a participation "
+    "memory. Enjoy the glory, champ.",
+]
+
+
+def generate_champion_blurb(info):
+    c, r = info["champion"], info["runner_up"]
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        return random.choice(FALLBACK_CHAMPION_BLURBS).format(c=c, r=r)
+    prompt = (
+        "You write the championship announcement for a group of friends' fantasy football "
+        f"league Discord. {c} just won the league's trophy, called The Mikki, beating {r} in the "
+        f"final {info['champ_score']:.2f} to {info['runner_score']:.2f}.\n\n"
+        "Write 2-3 short sentences congratulating the champion with real enthusiasm, with a "
+        "light, playful dig at the runner-up. Cheeky and a little bit inappropriate in the way "
+        "friends joke with each other (PG-13), but no slurs, nothing explicit, nothing about "
+        "anyone's real family, body, or personal life. Use the team names given. No hashtags. "
+        "Output only the message."
+    )
+    try:
+        resp = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            json={"model": MODEL, "max_tokens": 300, "messages": [{"role": "user", "content": prompt}]},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        text = "".join(b.get("text", "") for b in resp.json()["content"] if b.get("type") == "text").strip()
+        return text or random.choice(FALLBACK_CHAMPION_BLURBS).format(c=c, r=r)
+    except Exception as e:
+        print(f"Champion blurb failed ({e}); using fallback.")
+        return random.choice(FALLBACK_CHAMPION_BLURBS).format(c=c, r=r)
+
+
+def render_trophy_image(info):
+    """A gold 'The Mikki' trophy card for the champion. Returns PNG bytes."""
+    import math
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+
+    S = 2
+    W, H = 900, 1090
+    sc = lambda v: int(round(v * S))
+    cx = W / 2
+    BG, GOLD, MUTED, WHITE = (24, 26, 31), (241, 196, 15), (140, 144, 150), (245, 245, 247)
+
+    img = Image.new("RGBA", (sc(W), sc(H)), BG + (255,))
+
+    # soft golden glow behind the trophy
+    glow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse([sc(cx - 300), sc(170), sc(cx + 300), sc(780)], fill=(255, 196, 60, 120))
+    img = Image.alpha_composite(img, glow.filter(ImageFilter.GaussianBlur(sc(70))))
+
+    # confetti (fixed seed so the card is the same every time)
+    rnd = random.Random(11)
+    d = ImageDraw.Draw(img)
+    palette = [GOLD, (255, 255, 255), (231, 76, 60), (52, 152, 219), (46, 204, 113), (155, 89, 182)]
+    for _ in range(95):
+        x, y = rnd.uniform(20, W - 20), rnd.uniform(20, 800)
+        if 60 < y < 140:  # keep the heading readable
+            continue
+        w, h, a = rnd.uniform(6, 13), rnd.uniform(11, 22), rnd.uniform(0, math.pi)
+        pts = []
+        for dx, dy in ((-w, -h), (w, -h), (w, h), (-w, h)):
+            pts.append((sc(x + (dx * math.cos(a) - dy * math.sin(a)) / 2),
+                        sc(y + (dx * math.sin(a) + dy * math.cos(a)) / 2)))
+        d.polygon(pts, fill=rnd.choice(palette) + (255,))
+
+    # ----- trophy silhouette (mask) -----
+    mask = Image.new("L", img.size, 0)
+    m = ImageDraw.Draw(mask)
+    top, bot = 250, 490
+
+    def half_width(t):
+        return 44 + 112 * (1 - t ** 1.8) ** 0.9
+
+    left = [(sc(cx - half_width(i / 60)), sc(top + (i / 60) * (bot - top))) for i in range(61)]
+    right = [(sc(cx + half_width(i / 60)), sc(top + (i / 60) * (bot - top))) for i in range(61)]
+    m.polygon(left + right[::-1], fill=255)
+    m.rounded_rectangle([sc(cx - 160), sc(236), sc(cx + 160), sc(264)], radius=sc(14), fill=255)  # rim
+    m.arc([sc(cx - 188), sc(268), sc(cx - 48), sc(388)], 90, 270, fill=255, width=sc(18))        # handles
+    m.arc([sc(cx + 48), sc(268), sc(cx + 188), sc(388)], -90, 90, fill=255, width=sc(18))
+    m.rectangle([sc(cx - 17), sc(480), sc(cx + 17), sc(612)], fill=255)                          # stem
+    m.ellipse([sc(cx - 38), sc(520), sc(cx + 38), sc(554)], fill=255)                            # knob
+    m.ellipse([sc(cx - 54), sc(598), sc(cx + 54), sc(628)], fill=255)                            # collar
+    m.rounded_rectangle([sc(cx - 140), sc(622), sc(cx + 140), sc(664)], radius=sc(10), fill=255)
+
+    # horizontal gold gradient gives the metal a rounded look
+    stops = [(0.0, (120, 76, 8)), (0.18, (214, 160, 28)), (0.34, (255, 236, 150)),
+             (0.5, (246, 202, 62)), (0.75, (205, 146, 22)), (1.0, (110, 70, 6))]
+
+    def gradient_colour(t):
+        t = min(1.0, max(0.0, t))
+        for (t0, c0), (t1, c1) in zip(stops, stops[1:]):
+            if t <= t1:
+                k = (t - t0) / (t1 - t0)
+                return tuple(int(c0[i] + (c1[i] - c0[i]) * k) for i in range(3))
+        return stops[-1][1]
+
+    grad = Image.new("RGB", img.size)
+    gd = ImageDraw.Draw(grad)
+    span_l, span_r = cx - 200, cx + 200
+    for x in range(grad.width):
+        gd.line([(x, 0), (x, grad.height)], fill=gradient_colour((x / S - span_l) / (span_r - span_l)))
+    img = Image.composite(grad.convert("RGBA"), img, mask)
+
+    # dark outline for definition
+    edge = ImageChops.subtract(mask.filter(ImageFilter.MaxFilter(2 * S + 1)), mask)
+    img.paste((92, 58, 6, 255), mask=edge)
+
+    d = ImageDraw.Draw(img)
+    d.ellipse([sc(cx - 150), sc(240), sc(cx + 150), sc(260)], fill=(104, 66, 8))   # inside of the cup
+
+    # glossy highlight down the left side of the cup
+    ov = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    ts = [0.10 + 0.68 * i / 40 for i in range(41)]
+    pts = [(sc(cx - half_width(t) * 0.80), sc(top + t * (bot - top))) for t in ts]
+    pts += [(sc(cx - half_width(t) * 0.60), sc(top + t * (bot - top))) for t in reversed(ts)]
+    od.polygon(pts, fill=(255, 255, 255, 80))
+    img = Image.alpha_composite(img, ov)
+    d = ImageDraw.Draw(img)
+
+    # marble base with a gold nameplate
+    d.rounded_rectangle([sc(cx - 190), sc(664), sc(cx + 190), sc(784)], radius=sc(10),
+                        fill=(36, 31, 29), outline=(190, 140, 25), width=sc(3))
+    d.rounded_rectangle([sc(cx - 140), sc(690), sc(cx + 140), sc(752)], radius=sc(6),
+                        fill=(236, 190, 52), outline=(120, 80, 10), width=sc(3))
+    d.rounded_rectangle([sc(cx - 210), sc(784), sc(cx + 210), sc(812)], radius=sc(8),
+                        fill=(200, 150, 25), outline=(92, 58, 6), width=sc(3))
+
+    def spaced(text, y, font, fill, spacing):
+        gap = spacing * S
+        total = sum(d.textlength(ch, font=font) for ch in text) + gap * (len(text) - 1)
+        x = sc(cx) - total / 2
+        for ch in text:
+            d.text((x, sc(y)), ch, font=font, fill=fill, anchor="ls")
+            x += d.textlength(ch, font=font) + gap
+
+    spaced("THE MIKKI", 733, _font(sc(36), True), (70, 44, 4), 5)
+    spaced("CONGRATULATIONS", 108, _font(sc(30), True), GOLD, 7)
+
+    # champion name (shrinks to fit), then details
+    size = 62
+    name_font = _font(sc(size), True)
+    while size > 28 and d.textlength(info["champion"], font=name_font) > sc(W - 90):
+        size -= 2
+        name_font = _font(sc(size), True)
+    d.text((sc(cx), sc(900)), info["champion"], font=name_font, fill=WHITE, anchor="ms")
+
+    season = f"{info['season']} " if info.get("season") else ""
+    spaced(f"{season}MIKKI CHAMPION".upper(), 952, _font(sc(26), True), GOLD, 4)
+
+    detail = f"Defeated {info['runner_up']}, {info['champ_score']:.2f}\u2013{info['runner_score']:.2f}"
+    dfont = _font(sc(24))
+    while len(detail) > 12 and d.textlength(detail, font=dfont) > sc(W - 90):
+        detail = detail[:-2]
+    d.text((sc(cx), sc(1006)), detail, font=dfont, fill=MUTED, anchor="ms")
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+def in_champion_window(final_week, today=None):
+    """True only around the Tuesday after the final playoff week, so the scheduled
+    Tuesday run doesn't repeat the champion post in later weeks."""
+    start = get("/state/nfl").get("season_start_date")
+    if not start:
+        print("Sleeper didn't give a season start date; skipping the date check.")
+        return True
+    try:
+        d0 = date.fromisoformat(start)
+    except ValueError:
+        return True
+    tuesday = d0 + timedelta(days=7 * (final_week - 1) + 5)  # week 1 starts Thursday
+    today = today or datetime.now(timezone.utc).date()
+    return tuesday - timedelta(days=1) <= today <= tuesday + timedelta(days=5)
+
+
+def post_champion(week, league, names, rosters):
+    data = prepare_bracket(week, league, names, rosters)
+    if data is None:
+        print("Sleeper's playoff bracket isn't available yet; skipping.")
+        return
+    info = data["champion_info"]
+    if not info or week < data["final_week"]:
+        print("The championship hasn't been decided yet; no champion post.")
+        return
+    if SCHEDULED and not in_champion_window(data["final_week"]):
+        print("Not the Tuesday after the championship week; skipping the champion post.")
+        return
+
+    lines = [generate_champion_blurb(info), "", f"\U0001F948 Runner-up: **{info['runner_up']}**"]
+    if info.get("third"):
+        lines.append(f"\U0001F949 Third place: **{info['third']}**")
+    embed = {
+        "title": f"\U0001F451 {info['champion']} wins The Mikki!",
+        "description": "\n".join(lines),
+        "color": 0xF1C40F,
+    }
+    try:
+        png = render_trophy_image(info)
+        if DRY_RUN:
+            with open("the_mikki_trophy.png", "wb") as f:
+                f.write(png)
+            print("Saved the_mikki_trophy.png")
+            print(f"{embed['title']}\n\n{embed['description']}")
+            return
+        post_images([("the_mikki_trophy.png", png, embed)])
+        print("Posted the champion message.")
+        return
+    except Exception as e:
+        print(f"Trophy image failed ({e!r}); posting the message without it.")
+    if DRY_RUN:
+        print(f"{embed['title']}\n\n{embed['description']}")
+    else:
+        post_embeds([embed])
+        print("Posted the champion message (no image).")
 
 
 def find_week():
@@ -660,18 +1038,24 @@ def main():
     if mode == "auto":
         mode = "bracket" if week >= last_reg_week else "recap"
 
-    if mode == "bracket":
+    if mode == "recap" and week > last_reg_week:
+        if SCHEDULED:
+            mode = "champion"  # Tuesdays after the regular season: only the champion post
+        else:
+            print(f"Playoffs are underway (last scored week {week}); use mode bracket or champion.")
+            return
+
+    if mode in ("bracket", "champion"):
         if week < last_reg_week:
-            print(f"Regular season still on (last scored week {week}); no bracket yet.")
+            print(f"Regular season still on (last scored week {week}); no playoff posts yet.")
             return
         names, rosters = load_teams()
-        post_brackets(week, league, names, rosters)
+        if mode == "champion":
+            post_champion(week, league, names, rosters)
+        else:
+            post_brackets(week, league, names, rosters)
         return
 
-    # recap mode: weekly Winner/Weenie recap, regular season only
-    if week > last_reg_week:
-        print(f"Playoffs are underway (last scored week {week}); weekly recap not posted.")
-        return
     recap = build_recap(week)
     if recap is None:
         print(f"No scores found for week {week}; skipping.")
