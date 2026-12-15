@@ -177,9 +177,12 @@ def seed_teams(rosters, games, names=None):
 
 def build_recap(week):
     names, rosters = load_teams()
-    matchups = [m for m in get(f"/league/{LEAGUE_ID}/matchups/{week}") if m.get("points") is not None]
+    matchups = [
+        m for m in get(f"/league/{LEAGUE_ID}/matchups/{week}")
+        if m.get("matchup_id") is not None and (m.get("points") or 0) > 0
+    ]
 
-    if not any(m["points"] > 0 for m in matchups):
+    if not matchups:
         return None  # nothing played yet (offseason / early week)
 
     ranked = sorted(matchups, key=lambda m: m["points"], reverse=True)
@@ -230,8 +233,32 @@ def post_to_discord(week, text):
     r.raise_for_status()
 
 
+def find_week():
+    """Pick the week to recap: the WEEK override, else the most recent week with scores.
+
+    Sleeper can roll its "current" week forward before Tuesday's run, so we walk
+    backward from the reported week until we find one where games were played."""
+    forced = os.environ.get("WEEK")
+    if forced:
+        return int(forced)
+
+    state = get("/state/nfl")
+    if state.get("season_type") in ("off", "pre"):
+        print(f"NFL season_type is {state.get('season_type')!r}; nothing to recap.")
+        return None
+
+    for wk in range(state["week"], 0, -1):
+        games = get(f"/league/{LEAGUE_ID}/matchups/{wk}")
+        if any(m.get("matchup_id") is not None and (m.get("points") or 0) > 0 for m in games):
+            return wk
+    return None
+
+
 def main():
-    week = int(os.environ.get("WEEK") or get("/state/nfl")["week"])
+    week = find_week()
+    if week is None:
+        print("No week with scores found; skipping.")
+        return
     recap = build_recap(week)
     if recap is None:
         print(f"No scores found for week {week}; skipping.")
