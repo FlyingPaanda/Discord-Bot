@@ -2,14 +2,14 @@ name: Weekly league recap
 
 on:
   schedule:
-    - cron: "0 13 * * 2"   # Tuesdays 13:00 UTC (8am Eastern): Winner/Weenie recap, weeks 1-14
+    - cron: "0 13 * * 2"   # Tuesdays 13:00 UTC (8am Eastern): Winner/Weenie recap (weeks 1-14), champion post after week 17
     - cron: "0 13 * * 4"   # Thursdays 13:00 UTC (8am Eastern): playoff brackets, from week 15 on
   workflow_dispatch:
     inputs:
       mode:
         description: "What to post"
         type: choice
-        options: [auto, recap, bracket]
+        options: [auto, recap, bracket, champion]
         default: auto
       week:
         description: "Force a specific week (optional)"
@@ -30,4 +30,5 @@ jobs:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           WEEK: ${{ github.event.inputs.week }}
+          SCHEDULED: ${{ github.event_name == 'schedule' }}
           MODE: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.mode || 'auto') || (github.event.schedule == '0 13 * * 4' && 'bracket' || 'recap') }}
