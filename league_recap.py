@@ -6,13 +6,15 @@ Env vars:
   ANTHROPIC_API_KEY    (optional) enables a fresh AI-written blurb every week;
                        without it, a random pre-written blurb is used
   WEEK                 (optional) force a specific week, e.g. 7
-  MODE                 (optional) recap | bracket | champion | auto (default auto)
+  MODE                 (optional) recap | bracket | champion | insight | auto (default auto)
+  FEATURE              (optional) force one Wednesday insight, e.g. luck (see INSIGHTS below)
   DRY_RUN              (optional) set to 1 to print instead of posting
 """
 import io
 import json
 import os
 import random
+import statistics
 import sys
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -1043,6 +1045,565 @@ def post_champion(week, league, names, rosters):
         print("Posted the champion message (no image).")
 
 
+# ---------- Wednesday data drop ----------
+# One themed message per regular-season week. Edit this table to change which week gets what.
+INSIGHTS = {
+    1: "power", 2: "projection", 3: "odds", 4: "luck", 5: "streaks", 6: "consistency",
+    7: "tally", 8: "power", 9: "transactions", 10: "schedule", 11: "odds", 12: "records",
+    13: "power", 14: "tally",
+}
+POWER_WEEKS = sorted(w for w, f in INSIGHTS.items() if f == "power")
+
+_MATCHUPS = {}
+
+
+def weekly(wk):
+    if wk not in _MATCHUPS:
+        _MATCHUPS[wk] = get(f"/league/{LEAGUE_ID}/matchups/{wk}") or []
+    return _MATCHUPS[wk]
+
+
+def pairings(wk):
+    """(roster_a, roster_b) for every head-to-head game in a week, played or not."""
+    groups = defaultdict(list)
+    for m in weekly(wk):
+        if m.get("matchup_id") is not None:
+            groups[m["matchup_id"]].append(m["roster_id"])
+    return [tuple(g) for g in groups.values() if len(g) == 2]
+
+
+def played_games(through):
+    """(week, a, b, pts_a, pts_b) for every game that has been played through a week."""
+    out = []
+    for wk in range(1, through + 1):
+        groups = defaultdict(list)
+        for m in weekly(wk):
+            if m.get("matchup_id") is not None:
+                groups[m["matchup_id"]].append(m)
+        for pair in groups.values():
+            if len(pair) != 2:
+                continue
+            a, b = pair
+            pa, pb = a.get("points") or 0, b.get("points") or 0
+            if pa == 0 and pb == 0:
+                continue
+            out.append((wk, a["roster_id"], b["roster_id"], pa, pb))
+    return out
+
+
+def records(games, rids):
+    rec = {r: {"w": 0, "l": 0, "t": 0, "pf": 0.0, "pa": 0.0} for r in rids}
+    for wk, a, b, pa, pb in games:
+        for me, x, y in ((a, pa, pb), (b, pb, pa)):
+            rec[me]["pf"] += x
+            rec[me]["pa"] += y
+            rec[me]["w" if x > y else "l" if x < y else "t"] += 1
+    return rec
+
+
+def all_play(games, weeks=None):
+    """Each week, every team is compared with every other team's score that week."""
+    by_week = defaultdict(dict)
+    for wk, a, b, pa, pb in games:
+        by_week[wk][a], by_week[wk][b] = pa, pb
+    wins, n = defaultdict(float), defaultdict(int)
+    for wk, sc in by_week.items():
+        if weeks is not None and wk not in weeks:
+            continue
+        for r, p in sc.items():
+            for o, q in sc.items():
+                if o != r:
+                    n[r] += 1
+                    wins[r] += 1 if p > q else 0.5 if p == q else 0
+    return wins, n, by_week
+
+
+def short(name, n=22):
+    return name if len(name) <= n else name[: n - 1] + "\u2026"
+
+
+def fmt_rec(rc):
+    return f"{rc['w']}-{rc['l']}" + (f"-{rc['t']}" if rc["t"] else "")
+
+
+def cb(lines):
+    return "```\n" + "\n".join(lines) + "\n```"
+
+
+def ask_claude(prompt, max_tokens=300):
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        return ""
+    try:
+        r = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            json={"model": MODEL, "max_tokens": max_tokens, "messages": [{"role": "user", "content": prompt}]},
+            timeout=30,
+        )
+        r.raise_for_status()
+        return "".join(b.get("text", "") for b in r.json()["content"] if b.get("type") == "text").strip()
+    except Exception as e:
+        print(f"Commentary failed ({e}); posting without it.")
+        return ""
+
+
+def commentary(topic, facts):
+    """Optional 2-sentence quip (only when ANTHROPIC_API_KEY is set)."""
+    return ask_claude(
+        f"You write short commentary for a group of friends' fantasy football league Discord. "
+        f"Topic: {topic}. Here is the data that was just posted:\n\n{facts}\n\n"
+        "Write 2 short sentences calling out the most notable teams, cheeky and a little bit "
+        "inappropriate the way friends joke with each other (PG-13). No slurs, nothing explicit, "
+        "nothing about anyone's real family, body, or personal life; only roast fantasy results. "
+        "Use the team names exactly as given. No hashtags. Output only the commentary.",
+        200,
+    )
+
+
+# ----- power rankings -----
+
+def power_scores(through, rids):
+    """50% season all-play win%, 30% last-3-weeks all-play win%, 20% actual win%."""
+    games = played_games(through)
+    rec = records(games, rids)
+    sw, sn, _ = all_play(games)
+    rw, rn, _ = all_play(games, set(range(max(1, through - 2), through + 1)))
+    out = {}
+    for r in rids:
+        season = sw[r] / sn[r] if sn[r] else 0
+        recent = rw[r] / rn[r] if rn[r] else season
+        g = rec[r]["w"] + rec[r]["l"] + rec[r]["t"]
+        actual = (rec[r]["w"] + 0.5 * rec[r]["t"]) / g if g else 0
+        out[r] = 100 * (0.5 * season + 0.3 * recent + 0.2 * actual)
+    return out, rec
+
+
+def feat_power(week, names, rids, last_reg):
+    now, rec = power_scores(week, rids)
+    order = sorted(rids, key=lambda r: now[r], reverse=True)
+    earlier = [w for w in POWER_WEEKS if w < week]
+    prev_rank = {}
+    if earlier:
+        before, _ = power_scores(earlier[-1], rids)
+        prev_rank = {r: i for i, r in enumerate(sorted(rids, key=lambda r: before[r], reverse=True), 1)}
+    lines = [" #  Move  Team                    Rec     Pwr"]
+    for i, r in enumerate(order, 1):
+        d = prev_rank[r] - i if prev_rank else 0
+        mv = f"\u25b2{d}" if d > 0 else f"\u25bc{-d}" if d < 0 else ("\u2013" if prev_rank else "")
+        lines.append(f"{i:>2}  {mv:<4}  {short(names[r]):<22} {fmt_rec(rec[r]):>6} {now[r]:>6.1f}")
+    note = "Power score = 50% season all-play win%, 30% last-3-weeks all-play win%, 20% actual win%."
+    if earlier:
+        note += f" Movement is versus the week {earlier[-1]} rankings."
+    head = f"\U0001F451 **{names[order[0]]}** sits on the throne."
+    return "Power Rankings", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+
+
+# ----- winners and weenies tally -----
+
+def feat_tally(week, names, rids, last_reg):
+    games = played_games(week)
+    by_week = defaultdict(dict)
+    for wk, a, b, pa, pb in games:
+        by_week[wk][a], by_week[wk][b] = pa, pb
+    wins, weenies, log = defaultdict(int), defaultdict(int), []
+    for wk in sorted(by_week):
+        sc = by_week[wk]
+        top, low = max(sc, key=sc.get), min(sc, key=sc.get)
+        wins[top] += 1
+        weenies[low] += 1
+        log.append(f"Wk{wk:<2} \U0001F3C6 {short(names[top], 15):<15} {sc[top]:>5.1f} "
+                   f"\U0001F32D {short(names[low], 15):<15} {sc[low]:>5.1f}")
+    order = sorted(rids, key=lambda r: (-wins[r], weenies[r], names[r]))
+    lines = ["Team                    Winner  Weenie"]
+    for r in order:
+        lines.append(f"{short(names[r]):<22} {wins[r]:>6}  {weenies[r]:>6}")
+    def leaders(counts):
+        top = max(counts[r] for r in rids)
+        return " & ".join(f"**{names[r]}**" for r in rids if counts[r] == top), top
+
+    lw, tw = leaders(wins)
+    lwn, twn = leaders(weenies)
+    head = (f"\U0001F3C6 Most Winners: {lw} ({tw})\n"
+            f"\U0001F32D Most Weenies: {lwn} ({twn})")
+    body = f"{head}\n{cb(lines)}\n**Week by week**\n{cb(log)}"
+    return "Winners & Weenies Tally", body, "\n".join(lines)
+
+
+# ----- luck -----
+
+def feat_luck(week, names, rids, last_reg):
+    games = played_games(week)
+    rec = records(games, rids)
+    aw, an, _ = all_play(games)
+    rows = []
+    for r in rids:
+        g = rec[r]["w"] + rec[r]["l"] + rec[r]["t"]
+        exp = (aw[r] / an[r]) * g if an[r] else 0
+        act = rec[r]["w"] + 0.5 * rec[r]["t"]
+        rows.append((act - exp, r, exp, g))
+    rows.sort(reverse=True)
+    lines = ["Team                    Record   Expected  Luck"]
+    for luck, r, exp, g in rows:
+        lines.append(f"{short(names[r]):<22} {fmt_rec(rec[r]):>6}   {exp:>6.1f}  {luck:>+5.1f}")
+    lucky, unlucky = rows[0], rows[-1]
+    head = (f"\U0001F340 Luckiest: **{names[lucky[1]]}** ({lucky[0]:+.1f})  \u00b7  "
+            f"\U0001F327 Unluckiest: **{names[unlucky[1]]}** ({unlucky[0]:+.1f})")
+    note = "Expected wins = what your record would be if you played every team every week. Luck = actual wins minus expected."
+    return "Luck Report", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+
+
+# ----- streaks -----
+
+def feat_streaks(week, names, rids, last_reg):
+    res = defaultdict(list)
+    for wk, a, b, pa, pb in sorted(played_games(week), key=lambda g: g[0]):
+        res[a].append("W" if pa > pb else "L" if pa < pb else "T")
+        res[b].append("W" if pb > pa else "L" if pb < pa else "T")
+
+    def longest(seq, ch):
+        best = cur = 0
+        for x in seq:
+            cur = cur + 1 if x == ch else 0
+            best = max(best, cur)
+        return best
+
+    def current(seq):
+        n = 0
+        for x in reversed(seq):
+            if x != seq[-1]:
+                break
+            n += 1
+        return seq[-1], n
+
+    rows = []
+    for r in rids:
+        c, n = current(res[r]) if res[r] else ("-", 0)
+        rows.append((n if c == "W" else -n if c == "L" else 0, r, f"{c}{n}", longest(res[r], "W"), longest(res[r], "L")))
+    rows.sort(reverse=True)
+    lines = ["Team                    Now   Best W  Worst L"]
+    for _, r, cur, lw, ll in rows:
+        lines.append(f"{short(names[r]):<22} {cur:>4}   {lw:>5}   {ll:>6}")
+    hot, cold = rows[0], rows[-1]
+    head = f"\U0001F525 Hottest: **{names[hot[1]]}** ({hot[2]})  \u00b7  \U0001F9CA Coldest: **{names[cold[1]]}** ({cold[2]})"
+    return "Streak Watch", f"{head}\n{cb(lines)}", "\n".join(lines)
+
+
+# ----- scoring model + projections -----
+
+def score_model(games, rids, k=3):
+    """Per-team scoring mean and spread, pulled toward the league average early in the season
+    (k pseudo-games), so a week-2 sample doesn't make anyone look like a lock or a lost cause."""
+    scores = defaultdict(list)
+    for wk, a, b, pa, pb in games:
+        scores[a].append(pa)
+        scores[b].append(pb)
+    allv = [x for s in scores.values() for x in s]
+    lm = sum(allv) / len(allv) if allv else 100.0
+    lv = statistics.pvariance(allv) if len(allv) > 1 else 400.0
+    mu, sd = {}, {}
+    for r in rids:
+        s = scores[r]
+        n = len(s)
+        m = sum(s) / n if n else lm
+        v = statistics.pvariance(s) if n > 1 else lv
+        mu[r] = (n * m + k * lm) / (n + k)
+        sd[r] = max(8.0, ((n * v + k * lv) / (n + k)) ** 0.5)
+    return mu, sd
+
+
+def feat_projection(week, names, rids, last_reg, sims=5000):
+    games = played_games(week)
+    by_week = defaultdict(dict)
+    for wk, a, b, pa, pb in games:
+        by_week[wk][a], by_week[wk][b] = pa, pb
+    now_w, now_wn = defaultdict(int), defaultdict(int)
+    for sc in by_week.values():
+        now_w[max(sc, key=sc.get)] += 1
+        now_wn[min(sc, key=sc.get)] += 1
+    mu, sd = score_model(games, rids)
+    remaining = max(0, last_reg - week)
+    rnd = random.Random(week)
+    add_w, add_wn = defaultdict(float), defaultdict(float)
+    for _ in range(sims):
+        for _wk in range(remaining):
+            sc = {r: rnd.gauss(mu[r], sd[r]) for r in rids}
+            add_w[max(sc, key=sc.get)] += 1
+            add_wn[min(sc, key=sc.get)] += 1
+    proj_w = {r: now_w[r] + add_w[r] / sims for r in rids}
+    proj_wn = {r: now_wn[r] + add_wn[r] / sims for r in rids}
+    order = sorted(rids, key=lambda r: (-proj_w[r], proj_wn[r], names[r]))
+    lines = [" " * 23 + "WINNER       WEENIE",
+             "Team                    now  final   now  final"]
+    for r in order:
+        lines.append(f"{short(names[r]):<22} {now_w[r]:>4} {proj_w[r]:>6.1f}  {now_wn[r]:>4} {proj_wn[r]:>6.1f}")
+    top_w = max(rids, key=lambda r: proj_w[r])
+    top_wn = max(rids, key=lambda r: proj_wn[r])
+    head = (f"\U0001F3C6 Most Winners by season's end: **{names[top_w]}** (~{proj_w[top_w]:.1f})\n"
+            f"\U0001F32D Most Weenies by season's end: **{names[top_wn]}** (~{proj_wn[top_wn]:.1f})")
+    note = (f"Final regular-season totals if the remaining {remaining} weeks are simulated {sims:,} times from each "
+            "team's scoring average and spread. Early-season numbers lean toward the league average.")
+    return "Winner & Weenie Projections", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+
+
+# ----- consistency -----
+
+def feat_consistency(week, names, rids, last_reg):
+    scores = defaultdict(list)
+    for wk, a, b, pa, pb in played_games(week):
+        scores[a].append(pa)
+        scores[b].append(pb)
+    rows = []
+    for r in rids:
+        s = scores[r]
+        rows.append((statistics.pstdev(s) if len(s) > 1 else 0, r, sum(s) / len(s), max(s), min(s)))
+    rows.sort()
+    lines = ["Team                    Avg    High   Low    Spread"]
+    for sd, r, avg, hi, lo in rows:
+        lines.append(f"{short(names[r]):<22} {avg:>5.1f}  {hi:>5.1f}  {lo:>5.1f}  {sd:>5.1f}")
+    head = (f"\U0001F9D8 Most consistent: **{names[rows[0][1]]}**  \u00b7  "
+            f"\U0001F3A2 Boom or bust: **{names[rows[-1][1]]}**")
+    note = "Spread is the standard deviation of weekly scores. Lower means steadier."
+    return "Boom or Bust", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+
+
+# ----- transactions -----
+
+PLAYERS_URL = "https://api.sleeper.app/v1/players/nfl"
+
+
+def fetch_players():
+    """Sleeper's full NFL player list (large, so it's only fetched when a report needs names)."""
+    r = requests.get(PLAYERS_URL, timeout=90)
+    r.raise_for_status()
+    return r.json()
+
+
+def player_label(pid, db):
+    p = db.get(pid) or {}
+    name = (p.get("full_name") or " ".join(x for x in (p.get("first_name"), p.get("last_name")) if x)
+            or f"Player {pid}")
+    if p.get("position") == "DEF":
+        return name
+    tag = ", ".join(x for x in (p.get("position"), p.get("team")) if x)
+    return f"{name} ({tag})" if tag else name
+
+
+def feat_transactions(week, names, rids, last_reg):
+    # points each player scored in a team's starting lineup, week by week
+    started = {}
+    for wk in range(1, week + 1):
+        for m in weekly(wk):
+            if (m.get("points") or 0) <= 0:
+                continue
+            pp = m.get("players_points") or {}
+            for pid in m.get("starters") or []:
+                if pid in pp:
+                    started[(wk, m["roster_id"], pid)] = pp[pid] or 0
+
+    def since(rid, pid, wk0):
+        return sum(started.get((w, rid, pid), 0) for w in range(wk0, week + 1))
+
+    trades, claims = [], []
+    for wk in range(1, week + 1):
+        for t in get(f"/league/{LEAGUE_ID}/transactions/{wk}") or []:
+            if t.get("status") != "complete":
+                continue
+            adds = t.get("adds") or {}
+            if t.get("type") == "trade":
+                sides = {rid: [] for rid in (t.get("roster_ids") or [])}
+                for pid, rid in adds.items():
+                    sides.setdefault(rid, []).append(pid)
+                pts = {rid: sum(since(rid, p, wk) for p in pids) for rid, pids in sides.items()}
+                trades.append({"wk": wk, "sides": sides, "pts": pts, "total": sum(pts.values()),
+                               "picks": len(t.get("draft_picks") or []), "t": t})
+            elif t.get("type") == "waiver":
+                bid = (t.get("settings") or {}).get("waiver_bid")
+                for pid, rid in adds.items():
+                    claims.append({"wk": wk, "rid": rid, "pid": pid, "bid": bid, "pts": since(rid, pid, wk)})
+    top_trades = sorted(trades, key=lambda x: -x["total"])[:3]
+    top_claims = sorted(claims, key=lambda x: -x["pts"])[:3]
+
+    try:
+        db = fetch_players()
+    except Exception as e:
+        print(f"Couldn't load Sleeper's player list ({e}); showing player ids instead.")
+        db = {}
+
+    def label(pid):
+        return player_label(pid, db)
+
+    out = ["\U0001F501 **Most impactful trades**"]
+    if not top_trades:
+        out.append("No trades yet this season.")
+    for i, tr in enumerate(top_trades, 1):
+        title = " \u21c4 ".join(names.get(r, f"Team {r}") for r in tr["sides"])
+        out.append(f"**{i}. Week {tr['wk']}: {title}**")
+        for rid, pids in tr["sides"].items():
+            got = ", ".join(f"{label(p)} \u00b7 {since(rid, p, tr['wk']):.1f}" for p in pids) or "picks only"
+            out.append(f"\u2003{names.get(rid, rid)} got {got}")
+        ranked = sorted(tr["pts"].items(), key=lambda kv: -kv[1])
+        if len(ranked) >= 2 and ranked[0][1] - ranked[1][1] >= 1:
+            out.append(f"\u2003\u2192 **{names.get(ranked[0][0])}** is ahead by {ranked[0][1] - ranked[1][1]:.1f} pts since the deal")
+        faab = tr["t"].get("waiver_budget") or []
+        if faab:
+            out.append("\u2003" + ", ".join(f"${f.get('amount')} FAAB to {names.get(f.get('receiver'), f.get('receiver'))}" for f in faab))
+        if tr["picks"]:
+            out.append(f"\u2003Plus {tr['picks']} draft pick{'s' if tr['picks'] != 1 else ''}")
+    out.append("")
+    out.append("\U0001F4B8 **Most impactful waiver claims**")
+    if not top_claims:
+        out.append("No waiver claims yet this season.")
+    for i, c in enumerate(top_claims, 1):
+        bid = f"${c['bid']} FAAB" if c["bid"] is not None else "no FAAB bid"
+        out.append(f"**{i}. {names.get(c['rid'], c['rid'])}** claimed **{label(c['pid'])}** in week {c['wk']} "
+                   f"for {bid} \u2192 **{c['pts']:.1f} pts** in the lineup since")
+    out.append("")
+    out.append("*Impact = points the player has scored in the acquiring team's starting lineup since the move. "
+               "Waiver claims only (not free-agent pickups).*")
+    body = "\n".join(out)
+    return "Transaction Leaders", body, body
+
+
+# ----- schedule strength -----
+
+def feat_schedule(week, names, rids, last_reg):
+    games = played_games(week)
+    rec = records(games, rids)
+    gp = {r: max(1, rec[r]["w"] + rec[r]["l"] + rec[r]["t"]) for r in rids}
+    avg_pf = {r: rec[r]["pf"] / gp[r] for r in rids}
+    pa_pg = {r: rec[r]["pa"] / gp[r] for r in rids}
+    ros = defaultdict(list)
+    for wk in range(week + 1, last_reg + 1):
+        for a, b in pairings(wk):
+            ros[a].append(avg_pf[b])
+            ros[b].append(avg_pf[a])
+    ros_avg = {r: (sum(ros[r]) / len(ros[r]) if ros[r] else None) for r in rids}
+    has_ros = any(v is not None for v in ros_avg.values())
+    order = sorted(rids, key=lambda r: (-(ros_avg[r] or 0), -pa_pg[r])) if has_ros else sorted(rids, key=lambda r: -pa_pg[r])
+    lines = ["Team                    PA/G    Rest-of-way opp avg" if has_ros else "Team                    PA/G"]
+    for r in order:
+        extra = f"   {ros_avg[r]:>6.1f}" if has_ros and ros_avg[r] is not None else ""
+        lines.append(f"{short(names[r]):<22} {pa_pg[r]:>6.1f}{extra}")
+    if has_ros:
+        head = (f"\U0001FAA8 Toughest road ahead: **{names[order[0]]}**  \u00b7  "
+                f"\U0001F6CB Easiest: **{names[order[-1]]}**")
+        note = ("PA/G = points allowed per game so far. Rest-of-way is the average season scoring of the "
+                "opponents each team still has to face, sorted hardest first.")
+    else:
+        easy, hard = min(rids, key=lambda r: pa_pg[r]), max(rids, key=lambda r: pa_pg[r])
+        head = f"\U0001F6CB Easiest: **{names[easy]}**  \u00b7  \U0001FAA8 Toughest: **{names[hard]}**"
+        note = "PA/G = points allowed per game."
+    return "Strength of Schedule", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+
+
+# ----- playoff odds -----
+
+def feat_odds(week, names, rids, last_reg, sims=5000):
+    games = played_games(week)
+    rec = records(games, rids)
+    mu, sd = score_model(games, rids)
+    future = [p for wk in range(week + 1, last_reg + 1) for p in pairings(wk)]
+    rnd = random.Random(week)
+    made = defaultdict(int)
+    for _ in range(sims):
+        w = {r: rec[r]["w"] + 0.5 * rec[r]["t"] for r in rids}
+        pf = {r: rec[r]["pf"] for r in rids}
+        for a, b in future:
+            sa, sb = rnd.gauss(mu[a], sd[a]), rnd.gauss(mu[b], sd[b])
+            pf[a] += sa
+            pf[b] += sb
+            if sa > sb:
+                w[a] += 1
+            elif sb > sa:
+                w[b] += 1
+            else:
+                w[a] += 0.5
+                w[b] += 0.5
+        for r in sorted(rids, key=lambda r: (w[r], pf[r]), reverse=True)[:PLAYOFF_SPOTS]:
+            made[r] += 1
+    order = sorted(rids, key=lambda r: (-made[r], names[r]))
+    lines = ["Team                    Rec     Make Mikki"]
+    for r in order:
+        pct = 100 * made[r] / sims
+        if made[r] == sims:
+            shown, tag = "100%", "  IN"
+        elif made[r] == 0:
+            shown, tag = "0%", "  OUT"
+        elif pct > 99.9:
+            shown, tag = ">99.9%", ""
+        elif pct < 0.1:
+            shown, tag = "<0.1%", ""
+        else:
+            shown, tag = f"{pct:.1f}%", ""
+        lines.append(f"{short(names[r]):<22} {fmt_rec(rec[r]):>6}  {shown:>7}{tag}")
+    bubble = [r for r in order if 0 < made[r] < sims]
+    head = f"\U0001F3AF Games left: {last_reg - week}. " + (
+        f"Closest to the cut line: **{names[min(bubble, key=lambda r: abs(made[r] / sims - 0.5))]}**." if bubble else "The field is set.")
+    note = (f"Odds from {sims:,} simulations of the remaining schedule using each team's scoring average and spread "
+            "(early-season numbers lean toward the league average). Seeds approximated by wins, then points scored.")
+    return "Playoff Odds", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+
+
+# ----- records -----
+
+def feat_records(week, names, rids, last_reg):
+    games = played_games(week)
+    singles = []
+    for wk, a, b, pa, pb in games:
+        singles.append((pa, wk, a, pa > pb))
+        singles.append((pb, wk, b, pb > pa))
+    singles.sort(reverse=True)
+    best = [f"Wk{wk:<2} {short(names[r], 24):<24} {p:>6.1f}" for p, wk, r, _ in singles[:5]]
+    worst = [f"Wk{wk:<2} {short(names[r], 24):<24} {p:>6.1f}" for p, wk, r, _ in singles[::-1][:5]]
+    losses = [s for s in singles if not s[3]]
+    wins = [s for s in singles if s[3]]
+    hard = losses[0]
+    steal = wins[-1]
+    extra = (f"\U0001F494 Most points in a loss: **{names[hard[2]]}** ({hard[0]:.1f}, wk {hard[1]})\n"
+             f"\U0001F62E\u200d\U0001F4A8 Fewest points in a win: **{names[steal[2]]}** ({steal[0]:.1f}, wk {steal[1]})")
+    body = f"\U0001F3C5 **Hall of Fame**\n{cb(best)}\n\U0001F4A9 **Hall of Shame**\n{cb(worst)}\n{extra}"
+    return "Hall of Fame & Shame", body, "\n".join(best + worst)
+
+
+FEATURES = {
+    "power": feat_power, "tally": feat_tally, "projection": feat_projection,
+    "luck": feat_luck, "streaks": feat_streaks, "consistency": feat_consistency,
+    "transactions": feat_transactions, "schedule": feat_schedule, "odds": feat_odds, "records": feat_records,
+}
+
+
+def post_insight(week, last_reg_week):
+    forced = os.environ.get("FEATURE")
+    if forced and forced not in FEATURES:
+        print(f"Unknown FEATURE {forced!r}. Choose from: {', '.join(FEATURES)}")
+        return
+    if week > last_reg_week and not forced:
+        print(f"Regular season is over (last scored week {week}); no Wednesday data drop.")
+        return
+    feature = forced or INSIGHTS.get(week)
+    if not feature:
+        print(f"No insight planned for week {week}; skipping.")
+        return
+    names, rosters = load_teams()
+    rids = [r["roster_id"] for r in rosters]
+    title, body, facts = FEATURES[feature](week, names, rids, last_reg_week)
+    quip = commentary(title, facts)
+    if quip:
+        body += f"\n\n{quip}"
+    embed = {
+        "title": f"\U0001F4CA Week {week} \u00b7 {title}",
+        "description": body[:4000],
+        "color": 0x3498DB,
+        "footer": {"text": "Wednesday data drop"},
+    }
+    if DRY_RUN:
+        print(f"{embed['title']}\n\n{embed['description']}")
+    else:
+        post_embeds([embed])
+        print(f"Posted week {week} insight: {feature}.")
+
+
 def find_week():
     """Pick the week to recap: the WEEK override, else the most recent week with scores.
 
@@ -1074,6 +1635,10 @@ def main():
     playoff_start = (league.get("settings") or {}).get("playoff_week_start") or 15
     last_reg_week = playoff_start - 1
     mode = MODE
+
+    if mode == "insight":
+        post_insight(week, last_reg_week)
+        return
 
     if mode == "auto":
         mode = "bracket" if week >= last_reg_week else "recap"
