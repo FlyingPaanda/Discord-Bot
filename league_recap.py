@@ -28,6 +28,10 @@ MODE = (os.environ.get("MODE") or "auto").lower()
 SCHEDULED = (os.environ.get("SCHEDULED") or "").lower() == "true"
 MODEL = "claude-haiku-5-5"
 PLAYOFF_SPOTS = 8  # top 8 are "Seeking the Mikki"; everyone below is "Luedtke Bound"
+# Luedtke (places 9-12) round 1 is played in the first playoff week by default;
+# set LUEDTKE_WEEK_OFFSET=1 if your league plays it a week later.
+LUEDTKE_WEEK_OFFSET = int(os.environ.get("LUEDTKE_WEEK_OFFSET") or 0)
+HANDLES = {}  # roster_id -> Sleeper username, filled in by load_teams()
 
 
 def get(path):
@@ -44,6 +48,9 @@ def load_teams():
         u = users.get(r.get("owner_id"), {})
         team_name = (u.get("metadata") or {}).get("team_name")
         names[r["roster_id"]] = team_name or u.get("display_name") or f"Team {r['roster_id']}"
+        handle = u.get("display_name") or u.get("username")
+        if handle:
+            HANDLES[r["roster_id"]] = handle
     return names, rosters
 
 
@@ -258,153 +265,52 @@ def place_label(node, is_winners):
     return None
 
 
-def check_seeding(winners, seeds, playoff_teams):
-    """Warn (in the run log) if Sleeper's round-1 matchups don't match the
-    league's own tiebreaker seeding, e.g. 1v8, 4v5, 2v7, 3v6 for 8 teams."""
-    r1 = [m for m in winners if m["r"] == 1 and m.get("t1") and m.get("t2")]
-    n = len(r1) * 2
-    if not playoff_teams or n != playoff_teams:
+def check_seeding(winners, seeds, n_play):
+    """Log a note if Sleeper's own round-1 pairings differ from the league's seeding.
+    Our brackets always follow the league seeding, so this is only informational."""
+    r1 = [m for m in winners if m["r"] == 1 and not m.get("p") and m.get("t1") and m.get("t2")]
+    if len(r1) * 2 != n_play:
         return
-    expected = {frozenset((i, n + 1 - i)) for i in range(1, n // 2 + 1)}
+    expected = {frozenset((i, n_play + 1 - i)) for i in range(1, n_play // 2 + 1)}
     actual = {frozenset((seeds.get(m["t1"]), seeds.get(m["t2"]))) for m in r1}
     if actual != expected:
         fmt = lambda s: sorted(tuple(sorted(p, key=lambda x: (x is None, x))) for p in s)
-        print("WARNING: Sleeper's round-1 matchups don't match the league's tiebreaker seeding.")
-        print(f"  Sleeper has (by our seeds): {fmt(actual)}")
-        print(f"  Expected:                   {fmt(expected)}")
+        print("NOTE: Sleeper's own bracket pairs teams differently from the league seeding.")
+        print(f"  Sleeper's pairings (by league seed): {fmt(actual)}")
+        print(f"  Posted bracket uses:                 {fmt(expected)}")
 
 
-def split_winners(winners):
-    """Sleeper's winners_bracket can also contain consolation games (for example the
-    quarterfinal losers playing on). Keep only the real playoff bracket: every game on the
-    chain of 'winner' links leading to the championship, plus the 3rd place game."""
-    by_m = {m["m"]: m for m in winners}
-    final = next((m for m in winners if m.get("p") == 1), None)
-    keep = set()
-    if final:
-        stack = [final]
-        while stack:
-            m = stack.pop()
-            if m["m"] in keep:
-                continue
-            keep.add(m["m"])
-            for k in ("t1_from", "t2_from"):
-                src_id = (m.get(k) or {}).get("w")
-                if src_id in by_m:
-                    stack.append(by_m[src_id])
-    if len(keep) < 3:  # no link info from Sleeper: take the first games of each round, in order
-        total_rounds = max(m["r"] for m in winners)
-        keep = {final["m"]} if final else set()
-        for r in range(1, total_rounds + 1):
-            games = sorted([m for m in winners if m["r"] == r and not m.get("p")], key=lambda m: m["m"])
-            keep |= {m["m"] for m in games[: 2 ** (total_rounds - r)]}
-    return [m for m in winners if m["m"] in keep or m.get("p") == 3]
-
-
-def build_consolation(winners, label, score, seeds, week, total_rounds, start, round_type):
-    """The Mikki's consolation bracket for the quarterfinal losers.
-
-    Losers of the two quarterfinals feeding one semifinal (1v8 + 4v5) meet in one game;
-    losers of the other two (2v7 + 3v6) meet in the other. Those winners play for 5th,
-    those losers play for 7th. Games are scored from each team's weekly points, so
-    this works whether or not Sleeper tracks these games itself."""
-    qf = sorted([m for m in winners if m["r"] == 1 and not m.get("p")], key=lambda m: m["m"])
-    if len(qf) != 4:
-        return None
-    by_id = {m["m"]: m for m in qf}
-
-    # group the quarterfinals by the semifinal they feed (falls back to bracket order)
-    groups = None
-    sf = sorted([m for m in winners if m["r"] == 2 and not m.get("p")], key=lambda m: m["m"])
-    if len(sf) == 2:
-        g = [sorted(x for x in [(m.get("t1_from") or {}).get("w"), (m.get("t2_from") or {}).get("w")] if x)
-             for m in sf]
-        if all(len(x) == 2 and all(i in by_id for i in x) for x in g) and len({i for x in g for i in x}) == 4:
-            groups = [[by_id[i] for i in x] for x in g]
-    if groups is None:
-        groups = [qf[:2], qf[2:]]
-
-    def loser(m):
-        if m.get("l") is not None:
-            return m["l"]
-        w, t1, t2 = m.get("w"), m.get("t1"), m.get("t2")
-        if w is not None and t1 is not None and t2 is not None:
-            return t2 if w == t1 else t1
-        return None
-
-    def short(rid):
-        return f"({seeds[rid]})" if rid in seeds else "?"
-
-    def loser_slot(m):
-        rid = loser(m)
-        if rid is not None:
-            return label(rid), rid
-        if m.get("t1") and m.get("t2"):
-            return f"Loser of {short(m['t1'])} v {short(m['t2'])}", None
-        return "TBD", None
-
-    def round_done(r):
-        return round_weeks(r, total_rounds, start, round_type)[-1] <= week
-
-    def game(mid, r, title, a, b, col, row):
-        (la, ra), (lb, rb) = a, b
-        decided = False
-        sa = sb = None
-        winner = None
-        if ra is not None and rb is not None and round_done(r):
-            sa, sb = score(ra, r), score(rb, r)
-            if sa or sb:  # both zero means no points were recorded, so don't guess
-                decided = True
-                if sa != sb:
-                    winner = 0 if sa > sb else 1
-                else:  # exact tie: higher seed advances
-                    winner = 0 if seeds.get(ra, 99) <= seeds.get(rb, 99) else 1
-        return {
-            "m": mid, "r": r, "p": None, "place": None, "title": title,
-            "teams": [la, lb], "scores": [sa, sb] if decided else [None, None],
-            "winner": winner, "feeds": [None, None], "rids": [ra, rb],
-            "col": col, "row": row,
-        }
-
-    c1 = game("c1", 2, "Consolation 1", loser_slot(groups[0][0]), loser_slot(groups[0][1]), 0, 0)
-    c2 = game("c2", 2, "Consolation 2", loser_slot(groups[1][0]), loser_slot(groups[1][1]), 0, 1)
-
-    def advance(g, which, text):
-        if g["winner"] is None:
-            return text, None
-        i = g["winner"] if which == "w" else 1 - g["winner"]
-        rid = g["rids"][i]
-        return label(rid), rid
-
-    g5 = game("c5", 3, "5th place game",
-              advance(c1, "w", "Winner: Consolation 1"), advance(c2, "w", "Winner: Consolation 2"), 1, 0)
-    g7 = game("c7", 3, "7th place game",
-              advance(c1, "l", "Loser: Consolation 1"), advance(c2, "l", "Loser: Consolation 2"), 1, 1)
-
-    return {
-        "nodes": [c1, c2, g5, g7],
-        "links": [("c1", "c5"), ("c2", "c5"), ("c1", "c7"), ("c2", "c7")],
-    }
+def standard_order(n):
+    """Seed order for a bracket of n teams: 8 -> [1, 8, 4, 5, 2, 7, 3, 6] (1v8, 4v5, 2v7, 3v6)."""
+    order = [1, 2]
+    while len(order) < n:
+        size = len(order) * 2
+        order = [x for s in order for x in (s, size + 1 - s)]
+    return order
 
 
 def prepare_bracket(week, league, names, rosters):
-    """Load Sleeper's brackets and turn them into drawable data (None if not ready)."""
+    """Build both brackets from the league's own seeding (tiebreakers included).
+
+    Sleeper's bracket is only consulted to log a note when it disagrees. Games are scored
+    from each team's weekly points, so results never depend on Sleeper's pairings."""
     settings = league.get("settings") or {}
     start = settings.get("playoff_week_start") or 15
     round_type = settings.get("playoff_round_type") or 0
 
-    winners = get(f"/league/{LEAGUE_ID}/winners_bracket") or []
-    losers = get(f"/league/{LEAGUE_ID}/losers_bracket") or []
-    if not winners:
-        return None
-
     standings = seed_teams(rosters, head_to_head_games(start - 1), names)
-    seeds = {r["roster_id"]: i for i, r in enumerate(standings, 1)}
-    check_seeding(winners, seeds, settings.get("playoff_teams"))
+    ranked = [r["roster_id"] for r in standings]
+    seeds = {rid: i for i, rid in enumerate(ranked, 1)}
+    n_play = min(PLAYOFF_SPOTS, len(ranked))
+    if n_play < 4 or n_play & (n_play - 1):
+        print(f"Need 4 or 8 playoff teams to build a bracket (have {n_play}); skipping.")
+        return None
+    total_rounds = n_play.bit_length() - 1
 
-    playoff_teams = settings.get("playoff_teams") or len(
-        {t for m in winners if m["r"] == 1 for t in (m.get("t1"), m.get("t2")) if t}
-    )
+    try:
+        check_seeding(get(f"/league/{LEAGUE_ID}/winners_bracket") or [], seeds, n_play)
+    except Exception as e:
+        print(f"(Couldn't compare with Sleeper's bracket: {e})")
 
     points = {}
     for wk in range(start, week + 1):
@@ -412,86 +318,157 @@ def prepare_bracket(week, league, names, rosters):
             m["roster_id"]: m.get("points") or 0
             for m in get(f"/league/{LEAGUE_ID}/matchups/{wk}")
         }
-    total_rounds = max(m["r"] for m in winners)
-    final_week = round_weeks(total_rounds, total_rounds, start, round_type)[-1]
 
     def label(rid):
-        if rid is None:
-            return "TBD"
-        seed = seeds.get(rid)
-        name = names.get(rid, f"Team {rid}")
-        return f"({seed}) {name}" if seed else name
+        return f"({seeds[rid]}) {names.get(rid, f'Team {rid}')}" if rid in seeds else names.get(rid, "TBD")
 
-    def score(rid, r):
-        return sum(
-            points.get(wk, {}).get(rid, 0)
-            for wk in round_weeks(r, total_rounds, start, round_type)
-        )
+    def handle(rid):
+        h = HANDLES.get(rid)
+        return f"@{h}" if h and h.lower() != names.get(rid, "").lower() else ""
 
-    def to_nodes(matches, place_offset):
-        out = []
-        for m in matches:
-            t1, t2, w = m.get("t1"), m.get("t2"), m.get("w")
-            decided = w is not None and t1 is not None and t2 is not None
-            p = m.get("p")
-            out.append({
-                "r": m["r"],
-                "m": m["m"],
-                "p": p,
-                "place": p + place_offset if p else None,
-                "teams": [label(t1), label(t2)],
-                "scores": [score(t1, m["r"]), score(t2, m["r"])] if decided else [None, None],
-                "winner": ((0 if w == t1 else 1) if decided else None),
-                "feeds": [(m.get("t1_from") or {}).get("w"), (m.get("t2_from") or {}).get("w")],
-            })
-        return out
+    def mikki_weeks(r):
+        return round_weeks(r, total_rounds, start, round_type)
 
-    real = split_winners(winners)
-    consolation = build_consolation(real, label, score, seeds, week, total_rounds, start, round_type)
-    # we draw the consolation games ourselves, so drop Sleeper's copies of them
-    main_matches = real if consolation else winners
+    def luedtke_weeks(r):
+        if round_type == 2:
+            first = start + LUEDTKE_WEEK_OFFSET + 2 * (r - 1)
+            return [first, first + 1]
+        return [start + LUEDTKE_WEEK_OFFSET + r - 1]
 
-    final = next((m for m in winners if m.get("p") == 1 and m.get("w") is not None), None)
-    champion = names.get(final["w"], f"Team {final['w']}") if final else None
+    def play(weeks, a, b):
+        (la, ra), (lb, rb) = a, b
+        winner, scores = None, [None, None]
+        if ra is not None and rb is not None and weeks[-1] <= week:
+            sa = sum(points.get(wk, {}).get(ra, 0) for wk in weeks)
+            sb = sum(points.get(wk, {}).get(rb, 0) for wk in weeks)
+            if sa or sb:  # both zero means nothing recorded, so don't guess
+                scores = [sa, sb]
+                if sa != sb:
+                    winner = 0 if sa > sb else 1
+                else:  # exact tie: the higher seed advances
+                    winner = 0 if seeds.get(ra, 99) <= seeds.get(rb, 99) else 1
+        return {
+            "teams": [la, lb],
+            "handles": [handle(ra) if ra is not None else "", handle(rb) if rb is not None else ""],
+            "scores": scores, "winner": winner, "rids": [ra, rb],
+        }
+
+    TBD = ("TBD", None)
+
+    def slot(g, which):
+        """The team that advances (w) or drops (l) out of game g, or None if undecided."""
+        if g["winner"] is None:
+            return None
+        rid = g["rids"][g["winner"] if which == "w" else 1 - g["winner"]]
+        return (label(rid), rid)
+
+    def make(g, **k):
+        g.update({"p": None, "place": None, "feeds": [None, None], **k})
+        return g
+
+    # ---------- The Mikki ----------
+    order = standard_order(n_play)
+    seeded = [ranked[s - 1] for s in order]
+    nodes, prev, mid = [], [], 0
+    for r in range(1, total_rounds + 1):
+        cur = []
+        for k in range(n_play // 2 ** r):
+            mid += 1
+            if r == 1:
+                a_rid, b_rid = seeded[2 * k], seeded[2 * k + 1]
+                a, b, feeds = (label(a_rid), a_rid), (label(b_rid), b_rid), [None, None]
+            else:
+                pa, pb = prev[2 * k], prev[2 * k + 1]
+                a, b = slot(pa, "w") or TBD, slot(pb, "w") or TBD
+                feeds = [pa["m"], pb["m"]]
+            last = r == total_rounds
+            cur.append(make(play(mikki_weeks(r), a, b), r=r, m=mid, feeds=feeds,
+                            p=1 if last else None, place=1 if last else None))
+        nodes += cur
+        prev = cur
+    final = nodes[-1]
+    semis = [n for n in nodes if n["r"] == total_rounds - 1]
+    mid += 1
+    third = make(play(mikki_weeks(total_rounds), slot(semis[0], "l") or TBD, slot(semis[1], "l") or TBD),
+                 r=total_rounds, m=mid, p=3, place=3, feeds=[semis[0]["m"], semis[1]["m"]])
+    nodes.append(third)
+
+    # ---------- consolation for the quarterfinal losers (places 5-8) ----------
+    consolation = None
+    if total_rounds == 3:
+        qf = [n for n in nodes if n["r"] == 1]  # 1v8, 4v5, 2v7, 3v6
+
+        def loser_slot(g):
+            s = slot(g, "l")
+            if s:
+                return s
+            ra, rb = g["rids"]
+            return (f"Loser of ({seeds[ra]}) v ({seeds[rb]})", None)
+
+        def adv(g, which, text):
+            return slot(g, which) or (text, None)
+
+        c1 = make(play(mikki_weeks(2), loser_slot(qf[0]), loser_slot(qf[1])),
+                  r=2, m="c1", title="Consolation 1", col=0, row=0)
+        c2 = make(play(mikki_weeks(2), loser_slot(qf[2]), loser_slot(qf[3])),
+                  r=2, m="c2", title="Consolation 2", col=0, row=1)
+        g5 = make(play(mikki_weeks(3), adv(c1, "w", "Winner: Consolation 1"), adv(c2, "w", "Winner: Consolation 2")),
+                  r=3, m="c5", title="5th place game", col=1, row=0)
+        g7 = make(play(mikki_weeks(3), adv(c1, "l", "Loser: Consolation 1"), adv(c2, "l", "Loser: Consolation 2")),
+                  r=3, m="c7", title="7th place game", col=1, row=1)
+        consolation = {
+            "nodes": [c1, c2, g5, g7],
+            "links": [("c1", "c5"), ("c2", "c5"), ("c1", "c7"), ("c2", "c7")],
+        }
+
+    # ---------- The Luedtke (places 9-12) ----------
+    luedtke = None
+    low = ranked[n_play:]
+    show_handles = any(handle(rid) for rid in ranked)
+    if len(low) == 4:
+        pairs = [(low[0], low[3]), (low[1], low[2])]  # 9v12, 10v11
+        l1, l2 = [
+            make(play(luedtke_weeks(1), (label(a), a), (label(b), b)), r=1, m=k)
+            for k, (a, b) in enumerate(pairs, 1)
+        ]
+        g9 = make(play(luedtke_weeks(2), slot(l1, "w") or TBD, slot(l2, "w") or TBD),
+                  r=2, m=3, p=1, place=n_play + 1, feeds=[1, 2])
+        g11 = make(play(luedtke_weeks(2), slot(l1, "l") or TBD, slot(l2, "l") or TBD),
+                   r=2, m=4, p=3, place=n_play + 3, feeds=[1, 2])
+        luedtke = {
+            "nodes": [l1, l2, g9, g11], "champion": None, "consolation": None,
+            "subtitle": f"Places {n_play + 1}\u2013{n_play + 4}", "show_handles": show_handles,
+        }
 
     champion_info = None
-    if final:
-        t1, t2 = final.get("t1"), final.get("t2")
-        champ_id = final["w"]
-        runner_id = final.get("l") or (t2 if champ_id == t1 else t1)
-        third = next((m for m in winners if m.get("p") == 3 and m.get("w") is not None), None)
+    if final["winner"] is not None:
+        wi = final["winner"]
+        champ_id, runner_id = final["rids"][wi], final["rids"][1 - wi]
+        third_id = third["rids"][third["winner"]] if third["winner"] is not None else None
         champion_info = {
             "champion": names.get(champ_id, f"Team {champ_id}"),
+            "champion_handle": handle(champ_id),
             "runner_up": names.get(runner_id, f"Team {runner_id}"),
-            "champ_score": score(champ_id, final["r"]),
-            "runner_score": score(runner_id, final["r"]),
-            "third": names.get(third["w"], f"Team {third['w']}") if third else None,
+            "champ_score": final["scores"][wi],
+            "runner_score": final["scores"][1 - wi],
+            "third": names.get(third_id, f"Team {third_id}") if third_id is not None else None,
             "season": league.get("season"),
         }
 
-    data = {
+    return {
         "week": week,
-        "final_week": final_week,
+        "final_week": mikki_weeks(total_rounds)[-1],
         "champion_info": champion_info,
         "mikki": {
-            "nodes": to_nodes(main_matches, 0),
-            "champion": champion,
+            "nodes": nodes,
+            "champion": champion_info["champion"] if champion_info else None,
+            "champion_handle": champion_info["champion_handle"] if champion_info else "",
             "subtitle": None,
             "consolation": consolation,
+            "show_handles": show_handles,
         },
-        "luedtke": None,
+        "luedtke": luedtke,
     }
-    if losers:
-        first = min(m["r"] for m in losers)
-        n_teams = len({t for m in losers if m["r"] == first for t in (m.get("t1"), m.get("t2")) if t})
-        subtitle = f"Places {playoff_teams + 1}\u2013{playoff_teams + n_teams}" if n_teams else None
-        data["luedtke"] = {
-            "nodes": to_nodes(losers, playoff_teams),  # Sleeper's 1st/3rd become 9th/11th
-            "champion": None,
-            "subtitle": subtitle,
-            "consolation": None,
-        }
-    return data
 
 
 # ---------- text fallback (used if image rendering fails) ----------
@@ -580,8 +557,10 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
     from PIL import Image, ImageDraw
 
     S = 2  # draw at 2x so text and lines stay crisp
-    BOX_W, ROW_H, COL_GAP, SLOT_H = 368, 34, 72, 108
+    BOX_W, COL_GAP = 368, 72
+    ROW_H = 48 if bracket.get("show_handles") else 34  # taller rows leave room for the username
     BOX_H = ROW_H * 2
+    SLOT_H = BOX_H + 40
     MARGIN, HEADER_H, LABEL_H, FOOTER_H, CH_W = 40, 124, 24, 44, 260
     BG, PANEL, BORDER = (43, 45, 49), (30, 31, 34), (86, 89, 97)
     TEXT, MUTED = (242, 243, 245), (128, 132, 140)
@@ -640,6 +619,7 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
     f_title, f_sub = _font(sc(34), True), _font(sc(17))
     f_head, f_label = _font(sc(16), True), _font(sc(15), True)
     f_row, f_bold = _font(sc(17)), _font(sc(17), True)
+    f_handle = _font(sc(13))
 
     def put(x, y, text, font, fill, anchor="la"):
         try:
@@ -723,9 +703,14 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
             score_txt = f"{score:.2f}" if score is not None else ""
             score_w = d.textlength(score_txt, font=font) / S if score_txt else 0
             name_font, name = shrink_fit(name, won, sc(BOX_W - 28 - score_w - (8 if score_txt else 0)))
-            put(x + 12, ry + ROW_H / 2, name, name_font, color, "lm")
+            hnd = (n.get("handles") or ["", ""])[i]
+            ny = ry + ROW_H * (0.36 if hnd else 0.5)
+            put(x + 12, ny, name, name_font, color, "lm")
             if score_txt:
-                put(x + BOX_W - 12, ry + ROW_H / 2, score_txt, font, color, "rm")
+                put(x + BOX_W - 12, ny, score_txt, font, color, "rm")
+            if hnd:
+                put(x + 12, ry + ROW_H * 0.74, fit(hnd, f_handle, sc(BOX_W - 28)), f_handle,
+                    (176, 180, 188) if won else MUTED, "lm")
         d.line([sc(x + 2), sc(top + ROW_H), sc(x + BOX_W - 2), sc(top + ROW_H)], fill=BORDER, width=sc(1))
 
     # champion box
@@ -739,9 +724,14 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
             top = y0 + y
             d.rounded_rectangle([sc(x2), sc(top), sc(x2 + CH_W), sc(top + BOX_H)],
                                 radius=sc(7), fill=WIN_BG, outline=accent, width=sc(3))
-            put(x2 + CH_W / 2, top + 20, "CHAMPION", f_label, accent, "mm")
+            champ_hnd = bracket.get("champion_handle") or ""
+            ys = (0.22, 0.52, 0.80) if champ_hnd else (0.294, 0.69, 0)
+            put(x2 + CH_W / 2, top + BOX_H * ys[0], "CHAMPION", f_label, accent, "mm")
             champ_font, champ_txt = shrink_fit(champ_name, True, sc(CH_W - 24))
-            put(x2 + CH_W / 2, top + 47, champ_txt, champ_font, TEXT, "mm")
+            put(x2 + CH_W / 2, top + BOX_H * ys[1], champ_txt, champ_font, TEXT, "mm")
+            if champ_hnd:
+                put(x2 + CH_W / 2, top + BOX_H * ys[2], fit(champ_hnd, f_handle, sc(CH_W - 24)),
+                    f_handle, (176, 180, 188), "mm")
 
     buf = io.BytesIO()
     img.save(buf, "PNG", optimize=True)
@@ -779,7 +769,7 @@ def post_to_discord(week, text):
 def post_brackets(week, league, names, rosters):
     data = prepare_bracket(week, league, names, rosters)
     if data is None:
-        print("Sleeper's playoff bracket isn't available yet; skipping.")
+        print("Couldn't build the playoff bracket; skipping.")
         return
     if SCHEDULED and week >= data["final_week"]:
         print("The playoffs are over; skipping the bracket (the champion post covers it).")
@@ -978,14 +968,18 @@ def render_trophy_image(info):
         name_font = _font(sc(size), True)
     d.text((sc(cx), sc(900)), info["champion"], font=name_font, fill=WHITE, anchor="ms")
 
+    shift = 0
+    if info.get("champion_handle"):
+        d.text((sc(cx), sc(938)), info["champion_handle"], font=_font(sc(26)), fill=MUTED, anchor="ms")
+        shift = 34
     season = f"{info['season']} " if info.get("season") else ""
-    spaced(f"{season}MIKKI CHAMPION".upper(), 952, _font(sc(26), True), GOLD, 4)
+    spaced(f"{season}MIKKI CHAMPION".upper(), 952 + shift, _font(sc(26), True), GOLD, 4)
 
     detail = f"Defeated {info['runner_up']}, {info['champ_score']:.2f}\u2013{info['runner_score']:.2f}"
     dfont = _font(sc(24))
     while len(detail) > 12 and d.textlength(detail, font=dfont) > sc(W - 90):
         detail = detail[:-2]
-    d.text((sc(cx), sc(1006)), detail, font=dfont, fill=MUTED, anchor="ms")
+    d.text((sc(cx), sc(1006 + shift)), detail, font=dfont, fill=MUTED, anchor="ms")
 
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "PNG", optimize=True)
@@ -1011,7 +1005,7 @@ def in_champion_window(final_week, today=None):
 def post_champion(week, league, names, rosters):
     data = prepare_bracket(week, league, names, rosters)
     if data is None:
-        print("Sleeper's playoff bracket isn't available yet; skipping.")
+        print("Couldn't build the playoff bracket; skipping.")
         return
     info = data["champion_info"]
     if not info or week < data["final_week"]:
