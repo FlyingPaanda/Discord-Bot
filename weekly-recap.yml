@@ -4,15 +4,19 @@ on:
   schedule:
     - cron: "0 13 * * 2"   # Tuesdays 13:00 UTC (8am Eastern): Winner/Weenie recap (weeks 1-14), champion post after week 17
     - cron: "0 13 * * 4"   # Thursdays 13:00 UTC (8am Eastern): playoff brackets, from week 15 on
+    - cron: "0 0 * * 4"    # Thursdays 00:00 UTC (Wednesday 7-8pm Eastern): weekly data drop, weeks 1-14
   workflow_dispatch:
     inputs:
       mode:
         description: "What to post"
         type: choice
-        options: [auto, recap, bracket, champion]
+        options: [auto, recap, bracket, champion, insight]
         default: auto
       week:
         description: "Force a specific week (optional)"
+        required: false
+      feature:
+        description: "For mode insight, force one: power, tally, projection, luck, streaks, consistency, transactions, schedule, odds, records (optional)"
         required: false
 
 jobs:
@@ -31,4 +35,5 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           WEEK: ${{ github.event.inputs.week }}
           SCHEDULED: ${{ github.event_name == 'schedule' }}
-          MODE: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.mode || 'auto') || (github.event.schedule == '0 13 * * 4' && 'bracket' || 'recap') }}
+          FEATURE: ${{ github.event.inputs.feature }}
+          MODE: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.mode || 'auto') || (github.event.schedule == '0 13 * * 4' && 'bracket' || (github.event.schedule == '0 0 * * 4' && 'insight' || 'recap')) }}
