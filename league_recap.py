@@ -274,6 +274,33 @@ def check_seeding(winners, seeds, playoff_teams):
         print(f"  Expected:                   {fmt(expected)}")
 
 
+def split_winners(winners):
+    """Sleeper's winners_bracket can also contain consolation games (for example the
+    quarterfinal losers playing on). Keep only the real playoff bracket: every game on the
+    chain of 'winner' links leading to the championship, plus the 3rd place game."""
+    by_m = {m["m"]: m for m in winners}
+    final = next((m for m in winners if m.get("p") == 1), None)
+    keep = set()
+    if final:
+        stack = [final]
+        while stack:
+            m = stack.pop()
+            if m["m"] in keep:
+                continue
+            keep.add(m["m"])
+            for k in ("t1_from", "t2_from"):
+                src_id = (m.get(k) or {}).get("w")
+                if src_id in by_m:
+                    stack.append(by_m[src_id])
+    if len(keep) < 3:  # no link info from Sleeper: take the first games of each round, in order
+        total_rounds = max(m["r"] for m in winners)
+        keep = {final["m"]} if final else set()
+        for r in range(1, total_rounds + 1):
+            games = sorted([m for m in winners if m["r"] == r and not m.get("p")], key=lambda m: m["m"])
+            keep |= {m["m"] for m in games[: 2 ** (total_rounds - r)]}
+    return [m for m in winners if m["m"] in keep or m.get("p") == 3]
+
+
 def build_consolation(winners, label, score, seeds, week, total_rounds, start, round_type):
     """The Mikki's consolation bracket for the quarterfinal losers.
 
@@ -419,9 +446,10 @@ def prepare_bracket(week, league, names, rosters):
             })
         return out
 
-    consolation = build_consolation(winners, label, score, seeds, week, total_rounds, start, round_type)
-    # we draw the 5th/7th place games ourselves, so ignore any Sleeper placement games below 3rd
-    main_matches = [m for m in winners if not (consolation and (m.get("p") or 0) >= 5)]
+    real = split_winners(winners)
+    consolation = build_consolation(real, label, score, seeds, week, total_rounds, start, round_type)
+    # we draw the consolation games ourselves, so drop Sleeper's copies of them
+    main_matches = real if consolation else winners
 
     final = next((m for m in winners if m.get("p") == 1 and m.get("w") is not None), None)
     champion = names.get(final["w"], f"Team {final['w']}") if final else None
@@ -594,8 +622,8 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
         cons_head_y = bottom + 50
         cons_top = cons_head_y + 22 + LABEL_H
         cons_row = BOX_H + LABEL_H + 34
-        for n in cons_nodes:
-            pos[n["m"]] = (n["col"], cons_top + n["row"] * cons_row)
+        for n in cons_nodes:  # same column as the main-bracket round played that week
+            pos[n["m"]] = (col_of.get(n["r"], n["col"]), cons_top + n["row"] * cons_row)
         links += cons["links"]
         bottom = max(y for _, y in pos.values()) + BOX_H
 
@@ -626,6 +654,18 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
             text = text[:-1]
         return text.rstrip() + "\u2026"
 
+    sizes = [17, 16, 15, 14]
+    fonts = {(sz, b): _font(sc(sz), b) for sz in sizes for b in (False, True)}
+
+    def shrink_fit(text, bold, max_w):
+        """Prefer a slightly smaller font over cutting a long team name short."""
+        for sz in sizes:
+            f = fonts[(sz, bold)]
+            if d.textlength(text, font=f) <= max_w:
+                return f, text
+        f = fonts[(sizes[-1], bold)]
+        return f, fit(text, f, max_w)
+
     col_x = lambda c: MARGIN + c * (BOX_W + COL_GAP)
 
     # header
@@ -644,6 +684,11 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
         put(MARGIN, y0 + cons_head_y, "CONSOLATION BRACKET  \u00b7  PLACES 5\u20138", f_head, MUTED, "ls")
         d.line([sc(MARGIN), sc(y0 + cons_head_y + 10), sc(width - MARGIN), sc(y0 + cons_head_y + 10)],
                fill=BORDER, width=sc(1))
+        for r in sorted({n["r"] for n in cons_nodes}):  # repeat the week headers over these columns
+            put(col_x(col_of.get(r, 0)), y0 + cons_head_y, round_title(r, last_round).upper(), f_head, MUTED, "ls")
+        mid = cons_top + (cons_row + BOX_H) / 2
+        put(MARGIN, y0 + mid - 11, "Quarterfinal losers move", f_sub, MUTED, "lm")
+        put(MARGIN, y0 + mid + 13, "into the consolation bracket \u2192", f_sub, MUTED, "lm")
 
     # connectors (drawn first so boxes sit on top)
     for f, t in links:
@@ -677,8 +722,8 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
             score = n["scores"][i]
             score_txt = f"{score:.2f}" if score is not None else ""
             score_w = d.textlength(score_txt, font=font) / S if score_txt else 0
-            name = fit(name, font, sc(BOX_W - 28 - score_w - (8 if score_txt else 0)))
-            put(x + 12, ry + ROW_H / 2, name, font, color, "lm")
+            name_font, name = shrink_fit(name, won, sc(BOX_W - 28 - score_w - (8 if score_txt else 0)))
+            put(x + 12, ry + ROW_H / 2, name, name_font, color, "lm")
             if score_txt:
                 put(x + BOX_W - 12, ry + ROW_H / 2, score_txt, font, color, "rm")
         d.line([sc(x + 2), sc(top + ROW_H), sc(x + BOX_W - 2), sc(top + ROW_H)], fill=BORDER, width=sc(1))
@@ -695,7 +740,8 @@ def render_bracket_image(title, bracket, accent, is_winners, week):
             d.rounded_rectangle([sc(x2), sc(top), sc(x2 + CH_W), sc(top + BOX_H)],
                                 radius=sc(7), fill=WIN_BG, outline=accent, width=sc(3))
             put(x2 + CH_W / 2, top + 20, "CHAMPION", f_label, accent, "mm")
-            put(x2 + CH_W / 2, top + 47, fit(champ_name, f_bold, sc(CH_W - 24)), f_bold, TEXT, "mm")
+            champ_font, champ_txt = shrink_fit(champ_name, True, sc(CH_W - 24))
+            put(x2 + CH_W / 2, top + 47, champ_txt, champ_font, TEXT, "mm")
 
     buf = io.BytesIO()
     img.save(buf, "PNG", optimize=True)
