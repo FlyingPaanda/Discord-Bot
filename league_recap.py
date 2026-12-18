@@ -1130,6 +1130,16 @@ def cb(lines):
     return "```\n" + "\n".join(lines) + "\n```"
 
 
+def plain(lines):
+    """Lines as plain text (no markdown), for the AI commentary prompt."""
+    return "\n".join(l.replace("**", "").replace("*", "") for l in lines)
+
+
+def lst(legend, lines):
+    """Phone-friendly list: wraps on narrow screens, unlike a monospace table that scrolls sideways."""
+    return (f"*{legend}*\n" if legend else "") + "\n".join(lines)
+
+
 def ask_claude(prompt, max_tokens=300):
     key = os.environ.get("ANTHROPIC_API_KEY")
     if not key:
@@ -1187,16 +1197,16 @@ def feat_power(week, names, rids, last_reg):
     if earlier:
         before, _ = power_scores(earlier[-1], rids)
         prev_rank = {r: i for i, r in enumerate(sorted(rids, key=lambda r: before[r], reverse=True), 1)}
-    lines = [" #  Move  Team                    Rec     Pwr"]
+    lines = []
     for i, r in enumerate(order, 1):
         d = prev_rank[r] - i if prev_rank else 0
         mv = f"\u25b2{d}" if d > 0 else f"\u25bc{-d}" if d < 0 else ("\u2013" if prev_rank else "")
-        lines.append(f"{i:>2}  {mv:<4}  {short(names[r]):<22} {fmt_rec(rec[r]):>6} {now[r]:>6.1f}")
+        lines.append(f"{i}. {mv + ' ' if mv else ''}**{short(names[r], 26)}** \u00b7 {fmt_rec(rec[r])} \u00b7 {now[r]:.1f}")
     note = "Power score = 50% season all-play win%, 30% last-3-weeks all-play win%, 20% actual win%."
     if earlier:
         note += f" Movement is versus the week {earlier[-1]} rankings."
     head = f"\U0001F451 **{names[order[0]]}** sits on the throne."
-    return "Power Rankings", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+    return "Power Rankings", f"{head}\n{lst('Rank \u00b7 move \u00b7 record \u00b7 power score', lines)}\n\n*{note}*", plain(lines)
 
 
 # ----- winners and weenies tally -----
@@ -1212,12 +1222,12 @@ def feat_tally(week, names, rids, last_reg):
         top, low = max(sc, key=sc.get), min(sc, key=sc.get)
         wins[top] += 1
         weenies[low] += 1
-        log.append(f"Wk{wk:<2} \U0001F3C6 {short(names[top], 15):<15} {sc[top]:>5.1f} "
-                   f"\U0001F32D {short(names[low], 15):<15} {sc[low]:>5.1f}")
+        log.append(f"**Wk {wk}** \U0001F3C6 {short(names[top], 18)} {sc[top]:.1f} \u00b7 "
+                   f"\U0001F32D {short(names[low], 18)} {sc[low]:.1f}")
     order = sorted(rids, key=lambda r: (-wins[r], weenies[r], names[r]))
-    lines = ["Team                    Winner  Weenie"]
-    for r in order:
-        lines.append(f"{short(names[r]):<22} {wins[r]:>6}  {weenies[r]:>6}")
+    lines = []
+    for i, r in enumerate(order, 1):
+        lines.append(f"{i}. **{short(names[r], 26)}** \u00b7 \U0001F3C6 {wins[r]} \u00b7 \U0001F32D {weenies[r]}")
     def leaders(counts):
         top = max(counts[r] for r in rids)
         return " & ".join(f"**{names[r]}**" for r in rids if counts[r] == top), top
@@ -1226,8 +1236,8 @@ def feat_tally(week, names, rids, last_reg):
     lwn, twn = leaders(weenies)
     head = (f"\U0001F3C6 Most Winners: {lw} ({tw})\n"
             f"\U0001F32D Most Weenies: {lwn} ({twn})")
-    body = f"{head}\n{cb(lines)}\n**Week by week**\n{cb(log)}"
-    return "Winners & Weenies Tally", body, "\n".join(lines)
+    body = f"{head}\n\n{lst('Winners and Weenies so far', lines)}\n\n**Week by week**\n" + "\n".join(log)
+    return "Winners & Weenies Tally", body, plain(lines)
 
 
 # ----- luck -----
@@ -1243,14 +1253,14 @@ def feat_luck(week, names, rids, last_reg):
         act = rec[r]["w"] + 0.5 * rec[r]["t"]
         rows.append((act - exp, r, exp, g))
     rows.sort(reverse=True)
-    lines = ["Team                    Record   Expected  Luck"]
-    for luck, r, exp, g in rows:
-        lines.append(f"{short(names[r]):<22} {fmt_rec(rec[r]):>6}   {exp:>6.1f}  {luck:>+5.1f}")
+    lines = []
+    for i, (luck, r, exp, g) in enumerate(rows, 1):
+        lines.append(f"{i}. **{short(names[r], 26)}** \u00b7 {fmt_rec(rec[r])} \u00b7 exp {exp:.1f} \u00b7 {luck:+.1f}")
     lucky, unlucky = rows[0], rows[-1]
     head = (f"\U0001F340 Luckiest: **{names[lucky[1]]}** ({lucky[0]:+.1f})  \u00b7  "
             f"\U0001F327 Unluckiest: **{names[unlucky[1]]}** ({unlucky[0]:+.1f})")
     note = "Expected wins = what your record would be if you played every team every week. Luck = actual wins minus expected."
-    return "Luck Report", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+    return "Luck Report", f"{head}\n{lst('Record \u00b7 expected wins \u00b7 luck', lines)}\n\n*{note}*", plain(lines)
 
 
 # ----- streaks -----
@@ -1281,12 +1291,12 @@ def feat_streaks(week, names, rids, last_reg):
         c, n = current(res[r]) if res[r] else ("-", 0)
         rows.append((n if c == "W" else -n if c == "L" else 0, r, f"{c}{n}", longest(res[r], "W"), longest(res[r], "L")))
     rows.sort(reverse=True)
-    lines = ["Team                    Now   Best W  Worst L"]
-    for _, r, cur, lw, ll in rows:
-        lines.append(f"{short(names[r]):<22} {cur:>4}   {lw:>5}   {ll:>6}")
+    lines = []
+    for i, (_, r, cur, lw, ll) in enumerate(rows, 1):
+        lines.append(f"{i}. **{short(names[r], 26)}** \u00b7 {cur} \u00b7 best W{lw} \u00b7 worst L{ll}")
     hot, cold = rows[0], rows[-1]
     head = f"\U0001F525 Hottest: **{names[hot[1]]}** ({hot[2]})  \u00b7  \U0001F9CA Coldest: **{names[cold[1]]}** ({cold[2]})"
-    return "Streak Watch", f"{head}\n{cb(lines)}", "\n".join(lines)
+    return "Streak Watch", f"{head}\n{lst('Current streak \u00b7 longest win streak \u00b7 longest losing streak', lines)}", plain(lines)
 
 
 # ----- scoring model + projections -----
@@ -1333,17 +1343,17 @@ def feat_projection(week, names, rids, last_reg, sims=5000):
     proj_w = {r: now_w[r] + add_w[r] / sims for r in rids}
     proj_wn = {r: now_wn[r] + add_wn[r] / sims for r in rids}
     order = sorted(rids, key=lambda r: (-proj_w[r], proj_wn[r], names[r]))
-    lines = [" " * 23 + "WINNER       WEENIE",
-             "Team                    now  final   now  final"]
-    for r in order:
-        lines.append(f"{short(names[r]):<22} {now_w[r]:>4} {proj_w[r]:>6.1f}  {now_wn[r]:>4} {proj_wn[r]:>6.1f}")
+    lines = []
+    for i, r in enumerate(order, 1):
+        lines.append(f"{i}. **{short(names[r], 26)}** \u00b7 \U0001F3C6 {now_w[r]}\u2192{proj_w[r]:.1f} "
+                     f"\u00b7 \U0001F32D {now_wn[r]}\u2192{proj_wn[r]:.1f}")
     top_w = max(rids, key=lambda r: proj_w[r])
     top_wn = max(rids, key=lambda r: proj_wn[r])
     head = (f"\U0001F3C6 Most Winners by season's end: **{names[top_w]}** (~{proj_w[top_w]:.1f})\n"
             f"\U0001F32D Most Weenies by season's end: **{names[top_wn]}** (~{proj_wn[top_wn]:.1f})")
     note = (f"Final regular-season totals if the remaining {remaining} weeks are simulated {sims:,} times from each "
             "team's scoring average and spread. Early-season numbers lean toward the league average.")
-    return "Winner & Weenie Projections", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+    return "Winner & Weenie Projections", f"{head}\n{lst('Winners and Weenies: now \u2192 projected final', lines)}\n\n*{note}*", plain(lines)
 
 
 # ----- consistency -----
@@ -1358,13 +1368,13 @@ def feat_consistency(week, names, rids, last_reg):
         s = scores[r]
         rows.append((statistics.pstdev(s) if len(s) > 1 else 0, r, sum(s) / len(s), max(s), min(s)))
     rows.sort()
-    lines = ["Team                    Avg    High   Low    Spread"]
-    for sd, r, avg, hi, lo in rows:
-        lines.append(f"{short(names[r]):<22} {avg:>5.1f}  {hi:>5.1f}  {lo:>5.1f}  {sd:>5.1f}")
+    lines = []
+    for i, (sd, r, avg, hi, lo) in enumerate(rows, 1):
+        lines.append(f"{i}. **{short(names[r], 26)}** \u00b7 avg {avg:.1f} \u00b7 {lo:.0f}\u2013{hi:.0f} \u00b7 \u00b1{sd:.1f}")
     head = (f"\U0001F9D8 Most consistent: **{names[rows[0][1]]}**  \u00b7  "
             f"\U0001F3A2 Boom or bust: **{names[rows[-1][1]]}**")
     note = "Spread is the standard deviation of weekly scores. Lower means steadier."
-    return "Boom or Bust", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+    return "Boom or Bust", f"{head}\n{lst('Average \u00b7 low\u2013high \u00b7 spread', lines)}\n\n*{note}*", plain(lines)
 
 
 # ----- transactions -----
@@ -1481,10 +1491,10 @@ def feat_schedule(week, names, rids, last_reg):
     ros_avg = {r: (sum(ros[r]) / len(ros[r]) if ros[r] else None) for r in rids}
     has_ros = any(v is not None for v in ros_avg.values())
     order = sorted(rids, key=lambda r: (-(ros_avg[r] or 0), -pa_pg[r])) if has_ros else sorted(rids, key=lambda r: -pa_pg[r])
-    lines = ["Team                    PA/G    Rest-of-way opp avg" if has_ros else "Team                    PA/G"]
-    for r in order:
-        extra = f"   {ros_avg[r]:>6.1f}" if has_ros and ros_avg[r] is not None else ""
-        lines.append(f"{short(names[r]):<22} {pa_pg[r]:>6.1f}{extra}")
+    lines = []
+    for i, r in enumerate(order, 1):
+        extra = f" \u00b7 opp avg {ros_avg[r]:.1f}" if has_ros and ros_avg[r] is not None else ""
+        lines.append(f"{i}. **{short(names[r], 26)}** \u00b7 allowed {pa_pg[r]:.1f}/g{extra}")
     if has_ros:
         head = (f"\U0001FAA8 Toughest road ahead: **{names[order[0]]}**  \u00b7  "
                 f"\U0001F6CB Easiest: **{names[order[-1]]}**")
@@ -1494,7 +1504,8 @@ def feat_schedule(week, names, rids, last_reg):
         easy, hard = min(rids, key=lambda r: pa_pg[r]), max(rids, key=lambda r: pa_pg[r])
         head = f"\U0001F6CB Easiest: **{names[easy]}**  \u00b7  \U0001FAA8 Toughest: **{names[hard]}**"
         note = "PA/G = points allowed per game."
-    return "Strength of Schedule", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+    legend = "Points allowed per game \u00b7 average scoring of remaining opponents" if has_ros else "Points allowed per game"
+    return "Strength of Schedule", f"{head}\n{lst(legend, lines)}\n\n*{note}*", plain(lines)
 
 
 # ----- playoff odds -----
@@ -1523,26 +1534,26 @@ def feat_odds(week, names, rids, last_reg, sims=5000):
         for r in sorted(rids, key=lambda r: (w[r], pf[r]), reverse=True)[:PLAYOFF_SPOTS]:
             made[r] += 1
     order = sorted(rids, key=lambda r: (-made[r], names[r]))
-    lines = ["Team                    Rec     Make Mikki"]
-    for r in order:
+    lines = []
+    for i, r in enumerate(order, 1):
         pct = 100 * made[r] / sims
         if made[r] == sims:
-            shown, tag = "100%", "  IN"
+            shown, tag = "100%", " \u2705 IN"
         elif made[r] == 0:
-            shown, tag = "0%", "  OUT"
+            shown, tag = "0%", " \u274c OUT"
         elif pct > 99.9:
             shown, tag = ">99.9%", ""
         elif pct < 0.1:
             shown, tag = "<0.1%", ""
         else:
             shown, tag = f"{pct:.1f}%", ""
-        lines.append(f"{short(names[r]):<22} {fmt_rec(rec[r]):>6}  {shown:>7}{tag}")
+        lines.append(f"{i}. **{short(names[r], 26)}** \u00b7 {fmt_rec(rec[r])} \u00b7 {shown}{tag}")
     bubble = [r for r in order if 0 < made[r] < sims]
     head = f"\U0001F3AF Games left: {last_reg - week}. " + (
         f"Closest to the cut line: **{names[min(bubble, key=lambda r: abs(made[r] / sims - 0.5))]}**." if bubble else "The field is set.")
     note = (f"Odds from {sims:,} simulations of the remaining schedule using each team's scoring average and spread "
             "(early-season numbers lean toward the league average). Seeds approximated by wins, then points scored.")
-    return "Playoff Odds", f"{head}\n{cb(lines)}\n*{note}*", "\n".join(lines)
+    return "Playoff Odds", f"{head}\n{lst('Record \u00b7 chance to make the Mikki', lines)}\n\n*{note}*", plain(lines)
 
 
 # ----- records -----
@@ -1554,16 +1565,17 @@ def feat_records(week, names, rids, last_reg):
         singles.append((pa, wk, a, pa > pb))
         singles.append((pb, wk, b, pb > pa))
     singles.sort(reverse=True)
-    best = [f"Wk{wk:<2} {short(names[r], 24):<24} {p:>6.1f}" for p, wk, r, _ in singles[:5]]
-    worst = [f"Wk{wk:<2} {short(names[r], 24):<24} {p:>6.1f}" for p, wk, r, _ in singles[::-1][:5]]
+    best = [f"{i}. **{short(names[r], 26)}** \u00b7 {p:.1f} (wk {wk})" for i, (p, wk, r, _) in enumerate(singles[:5], 1)]
+    worst = [f"{i}. **{short(names[r], 26)}** \u00b7 {p:.1f} (wk {wk})" for i, (p, wk, r, _) in enumerate(singles[::-1][:5], 1)]
     losses = [s for s in singles if not s[3]]
     wins = [s for s in singles if s[3]]
     hard = losses[0]
     steal = wins[-1]
     extra = (f"\U0001F494 Most points in a loss: **{names[hard[2]]}** ({hard[0]:.1f}, wk {hard[1]})\n"
              f"\U0001F62E\u200d\U0001F4A8 Fewest points in a win: **{names[steal[2]]}** ({steal[0]:.1f}, wk {steal[1]})")
-    body = f"\U0001F3C5 **Hall of Fame**\n{cb(best)}\n\U0001F4A9 **Hall of Shame**\n{cb(worst)}\n{extra}"
-    return "Hall of Fame & Shame", body, "\n".join(best + worst)
+    body = (f"\U0001F3C5 **Hall of Fame**\n" + "\n".join(best) +
+            f"\n\n\U0001F4A9 **Hall of Shame**\n" + "\n".join(worst) + f"\n\n{extra}")
+    return "Hall of Fame & Shame", body, plain(best + worst)
 
 
 FEATURES = {
