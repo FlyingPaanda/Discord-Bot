@@ -5,18 +5,22 @@ on:
     - cron: "0 13 * * 2"   # Tuesdays 13:00 UTC (8am Eastern): Winner/Weenie recap (weeks 1-14), champion post after week 17
     - cron: "0 13 * * 4"   # Thursdays 13:00 UTC (8am Eastern): playoff brackets, from week 15 on
     - cron: "0 0 * * 4"    # Thursdays 00:00 UTC (Wednesday 7-8pm Eastern): weekly data drop, weeks 1-14
+    - cron: "0 14 * * *"   # Daily 14:00 UTC (9-10am Eastern): offseason only (NFL kickoff countdown + flirty messages)
   workflow_dispatch:
     inputs:
       mode:
         description: "What to post"
         type: choice
-        options: [auto, recap, bracket, champion, insight]
+        options: [auto, recap, bracket, champion, insight, offseason]
         default: auto
       week:
         description: "Force a specific week (optional)"
         required: false
       feature:
-        description: "For mode insight, force one: power, tally, projection, luck, streaks, consistency, transactions, schedule, odds, records (optional)"
+        description: "For mode insight, force one: power, tally, projection, positions, busts, luck, streaks, consistency, transactions, schedule, odds, records. For mode offseason: countdown or flirt (optional)"
+        required: false
+      date:
+        description: "For mode offseason, pretend today is this date, YYYY-MM-DD (optional, for testing)"
         required: false
 
 jobs:
@@ -36,4 +40,5 @@ jobs:
           WEEK: ${{ github.event.inputs.week }}
           SCHEDULED: ${{ github.event_name == 'schedule' }}
           FEATURE: ${{ github.event.inputs.feature }}
-          MODE: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.mode || 'auto') || (github.event.schedule == '0 13 * * 4' && 'bracket' || (github.event.schedule == '0 0 * * 4' && 'insight' || 'recap')) }}
+          OFFSEASON_DATE: ${{ github.event.inputs.date }}
+          MODE: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.mode || 'auto') || (github.event.schedule == '0 13 * * 4' && 'bracket' || (github.event.schedule == '0 0 * * 4' && 'insight' || (github.event.schedule == '0 14 * * *' && 'offseason' || 'recap'))) }}
