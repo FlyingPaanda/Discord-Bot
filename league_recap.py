@@ -1427,6 +1427,7 @@ def feat_consistency(week, names, rids, last_reg):
 
 POSITIONS = ["QB", "RB", "WR", "TE", "K"]
 OUT_STATUSES = {"Out", "IR", "PUP", "Sus", "COV", "NA"}
+TOP_N = 3  # players shown per position in Position Kings and the Bust Report
 
 
 def pname(pid, db):
@@ -1471,7 +1472,7 @@ def feat_positions(week, names, rids, last_reg):
     out, facts = [], []
     for pos in POSITIONS:
         top = sorted((x for x in per_player.items() if (db.get(x[0]) or {}).get("position") == pos),
-                     key=lambda x: -x[1]["pts"])[:2]
+                     key=lambda x: -x[1]["pts"])[:TOP_N]
         out.append(f"**{pos}**")
         if not top:
             out.append("No starters yet.")
@@ -1509,7 +1510,7 @@ def feat_busts(week, names, rids, last_reg):
         rows[pos].append((med, sum(pts) / len(pts), pid, rid, len(pts)))
     out, facts = [], []
     for pos in POSITIONS:
-        worst = sorted(rows[pos], key=lambda x: (x[0], x[1]))[:2]
+        worst = sorted(rows[pos], key=lambda x: (x[0], x[1]))[:TOP_N]
         out.append(f"**{pos}**")
         if not worst:
             out.append("Nobody qualifies yet.")
