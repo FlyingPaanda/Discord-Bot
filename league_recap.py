@@ -1459,7 +1459,8 @@ def feat_positions(week, names, rids, last_reg):
     except Exception as e:
         print(f"Couldn't load Sleeper's player list ({e}); skipping the position report.")
         return None
-    _, log = start_log(week)
+    played, log = start_log(week)
+    need = max(3, int(played / 2) + 1)  # more than half of the weeks played, and at least 3 (byes don't count against anyone)
     per_player = defaultdict(lambda: {"pts": 0.0, "owners": defaultdict(float), "starts": 0})
     for (pid, rid), pts in log.items():
         pos = (db.get(pid) or {}).get("position")
@@ -1471,19 +1472,23 @@ def feat_positions(week, names, rids, last_reg):
         d["owners"][rid] += sum(pts)
     out, facts = [], []
     for pos in POSITIONS:
-        top = sorted((x for x in per_player.items() if (db.get(x[0]) or {}).get("position") == pos),
-                     key=lambda x: -x[1]["pts"])[:TOP_N]
+        top = sorted((x for x in per_player.items()
+                      if (db.get(x[0]) or {}).get("position") == pos and x[1]["starts"] >= need),
+                     key=lambda x: -x[1]["pts"] / x[1]["starts"])[:TOP_N]
         out.append(f"**{pos}**")
         if not top:
-            out.append("No starters yet.")
+            out.append("Nobody qualifies yet.")
         for i, (pid, d) in enumerate(top, 1):
             owner = max(d["owners"], key=d["owners"].get)
-            line = f"{i}. **{pname(pid, db)}** \u00b7 {d['pts']:.1f} pts \u00b7 {short(names[owner], 26)}"
+            line = (f"{i}. **{pname(pid, db)}** \u00b7 {d['pts'] / d['starts']:.1f} pts/wk \u00b7 "
+                    f"{d['starts']} wks \u00b7 {short(names[owner], 26)}")
             out.append(line)
             facts.append(f"{pos}: {line}")
         out.append("")
-    head = "\U0001F451 The best player at every position, by points scored in a starting lineup."
-    note = "Points count only in weeks a team started the player. Kickers included, defenses not."
+    head = "\U0001F451 The best player at every position, by points per week in a starting lineup."
+    note = (f"Average points in the weeks a team started the player, so bye weeks and short stints don't count "
+            f"against anyone. Only players started in more than half of the {played} weeks played so far. "
+            "Kickers included, defenses not.")
     body = f"{head}\n\n" + "\n".join(out).strip() + f"\n\n*{note}*"
     return "Position Kings", body, plain(facts)
 
