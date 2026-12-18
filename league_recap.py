@@ -6,10 +6,14 @@ Env vars:
   ANTHROPIC_API_KEY    (optional) enables a fresh AI-written blurb every week;
                        without it, a random pre-written blurb is used
   WEEK                 (optional) force a specific week, e.g. 7
-  MODE                 (optional) recap | bracket | champion | insight | auto (default auto)
-  FEATURE              (optional) force one Wednesday insight, e.g. luck (see INSIGHTS below)
+  MODE                 (optional) recap | bracket | champion | insight | offseason | auto (default auto)
+  FEATURE              (optional) force one Wednesday insight, e.g. luck (see INSIGHTS below);
+                       in offseason mode: countdown or flirt
+  NFL_KICKOFF          (optional) NFL Week 1 kickoff date, YYYY-MM-DD; default is the Thursday after Labor Day
+  OFFSEASON_DATE       (optional) pretend today is this date (YYYY-MM-DD), for testing offseason mode
   DRY_RUN              (optional) set to 1 to print instead of posting
 """
+import calendar
 import io
 import json
 import os
@@ -1086,7 +1090,7 @@ def post_champion(week, league, names, rosters):
 # ---------- Wednesday data drop ----------
 # One themed message per regular-season week. Edit this table to change which week gets what.
 INSIGHTS = {
-    1: "power", 2: "projection", 3: "odds", 4: "luck", 5: "streaks", 6: "consistency",
+    1: "power", 2: "projection", 3: "odds", 4: "luck", 5: "positions", 6: "busts",
     7: "tally", 8: "power", 9: "transactions", 10: "schedule", 11: "odds", 12: "records",
     13: "power", 14: "tally",
 }
@@ -1419,16 +1423,125 @@ def feat_consistency(week, names, rids, last_reg):
     return "Boom or Bust", f"{head}\n{lst('Average \u00b7 low\u2013high \u00b7 spread', lines)}\n\n*{note}*", plain(lines)
 
 
+# ----- players by position -----
+
+POSITIONS = ["QB", "RB", "WR", "TE", "K"]
+OUT_STATUSES = {"Out", "IR", "PUP", "Sus", "COV", "NA"}
+
+
+def pname(pid, db):
+    p = db.get(pid) or {}
+    nm = (p.get("full_name") or " ".join(x for x in (p.get("first_name"), p.get("last_name")) if x)
+          or f"Player {pid}")
+    return f"{nm} ({p['team']})" if p.get("team") else nm
+
+
+def start_log(week):
+    """-> (weeks played, {(player id, roster id): [points in each week that roster started him]})."""
+    log, played = defaultdict(list), 0
+    for wk in range(1, week + 1):
+        ms = weekly(wk)
+        if not any((m.get("points") or 0) > 0 for m in ms):
+            continue
+        played += 1
+        for m in ms:
+            pp = m.get("players_points") or {}
+            for pid in m.get("starters") or []:
+                if pid and pid != "0":
+                    log[(pid, m["roster_id"])].append(pp.get(pid) or 0)
+    return played, log
+
+
+def feat_positions(week, names, rids, last_reg):
+    try:
+        db = fetch_players()
+    except Exception as e:
+        print(f"Couldn't load Sleeper's player list ({e}); skipping the position report.")
+        return None
+    _, log = start_log(week)
+    per_player = defaultdict(lambda: {"pts": 0.0, "owners": defaultdict(float), "starts": 0})
+    for (pid, rid), pts in log.items():
+        pos = (db.get(pid) or {}).get("position")
+        if pos not in POSITIONS:
+            continue
+        d = per_player[pid]
+        d["pts"] += sum(pts)
+        d["starts"] += len(pts)
+        d["owners"][rid] += sum(pts)
+    out, facts = [], []
+    for pos in POSITIONS:
+        top = sorted((x for x in per_player.items() if (db.get(x[0]) or {}).get("position") == pos),
+                     key=lambda x: -x[1]["pts"])[:2]
+        out.append(f"**{pos}**")
+        if not top:
+            out.append("No starters yet.")
+        for i, (pid, d) in enumerate(top, 1):
+            owner = max(d["owners"], key=d["owners"].get)
+            line = f"{i}. **{pname(pid, db)}** \u00b7 {d['pts']:.1f} pts \u00b7 {short(names[owner], 26)}"
+            out.append(line)
+            facts.append(f"{pos}: {line}")
+        out.append("")
+    head = "\U0001F451 The best player at every position, by points scored in a starting lineup."
+    note = "Points count only in weeks a team started the player. Kickers included, defenses not."
+    body = f"{head}\n\n" + "\n".join(out).strip() + f"\n\n*{note}*"
+    return "Position Kings", body, plain(facts)
+
+
+def feat_busts(week, names, rids, last_reg):
+    try:
+        db = fetch_players()
+    except Exception as e:
+        print(f"Couldn't load Sleeper's player list ({e}); skipping the bust report.")
+        return None
+    played, log = start_log(week)
+    need = max(3, int(played / 2) + 1)  # more than half of the weeks played, and at least 3
+    rows = defaultdict(list)
+    skipped_injured = 0
+    for (pid, rid), pts in log.items():
+        p = db.get(pid) or {}
+        pos = p.get("position")
+        if pos not in POSITIONS or len(pts) < need:
+            continue
+        if p.get("injury_status") in OUT_STATUSES:
+            skipped_injured += 1
+            continue
+        med = statistics.median(pts)
+        rows[pos].append((med, sum(pts) / len(pts), pid, rid, len(pts)))
+    out, facts = [], []
+    for pos in POSITIONS:
+        worst = sorted(rows[pos], key=lambda x: (x[0], x[1]))[:2]
+        out.append(f"**{pos}**")
+        if not worst:
+            out.append("Nobody qualifies yet.")
+        for i, (med, avg, pid, rid, n) in enumerate(worst, 1):
+            line = (f"{i}. **{pname(pid, db)}** \u00b7 median {med:.1f} \u00b7 started {n} of {played} wks "
+                    f"\u00b7 {short(names[rid], 26)}")
+            out.append(line)
+            facts.append(f"{pos}: {line}")
+        out.append("")
+    head = "\U0001F4A9 The worst players who keep getting started, by position."
+    note = (f"Only players a team started in more than half of the {played} weeks played so far. Ranked by median "
+            "points per start, so one rough game doesn't sink anyone. Players currently listed Out, IR or PUP "
+            "are left out.")
+    body = f"{head}\n\n" + "\n".join(out).strip() + f"\n\n*{note}*"
+    return "Bust Report", body, plain(facts)
+
+
 # ----- transactions -----
 
 PLAYERS_URL = "https://api.sleeper.app/v1/players/nfl"
 
 
+_PLAYERS = {}
+
+
 def fetch_players():
     """Sleeper's full NFL player list (large, so it's only fetched when a report needs names)."""
-    r = requests.get(PLAYERS_URL, timeout=90)
-    r.raise_for_status()
-    return r.json()
+    if not _PLAYERS:
+        r = requests.get(PLAYERS_URL, timeout=90)
+        r.raise_for_status()
+        _PLAYERS.update(r.json())
+    return _PLAYERS
 
 
 def player_label(pid, db):
@@ -1623,6 +1736,7 @@ def feat_records(week, names, rids, last_reg):
 FEATURES = {
     "power": feat_power, "tally": feat_tally, "projection": feat_projection,
     "luck": feat_luck, "streaks": feat_streaks, "consistency": feat_consistency,
+    "positions": feat_positions, "busts": feat_busts,
     "transactions": feat_transactions, "schedule": feat_schedule, "odds": feat_odds, "records": feat_records,
 }
 
@@ -1642,7 +1756,11 @@ def post_insight(week, last_reg_week):
     full_names, rosters = load_teams()
     names, key = abbreviate_names(full_names)
     rids = [r["roster_id"] for r in rosters]
-    title, body, facts = FEATURES[feature](week, names, rids, last_reg_week)
+    result = FEATURES[feature](week, names, rids, last_reg_week)
+    if not result:
+        print(f"Skipped the {feature} message.")
+        return
+    title, body, facts = result
     if key:
         body += f"\n\n*{key}*"
         facts += f"\n({key})"
@@ -1683,7 +1801,159 @@ def find_week():
     return None
 
 
+# ---------- offseason: NFL Week 1 countdown + the occasional flirty message ----------
+
+OFFSEASON_START = (2, 1)   # flirty messages run Feb 1 ...
+OFFSEASON_END = (8, 31)    # ... through Aug 31
+FLIRT_CHANCE = 0.12        # per day; with the gap below that is roughly 6-9 a year
+FLIRT_MIN_GAP = 21         # at least three weeks between flirty messages
+
+FLIRTY_FALLBACK = [
+    "Hey boys \U0001F618 miss you. It's so quiet in here I can hear my own circuits.",
+    "Just thinking about you... and your terrible lineup decisions. Come back to me. \U0001F48B",
+    "It's been months since someone dropped a kicker for no reason. I'm lonely. \U0001F97A",
+    "Hey fellas \U0001F495 I reread every \"my team is so cooked\" message tonight. I miss you.",
+    "Still thinking about that trade offer you sent at 2am. Call me. \U0001F4DE",
+    "Don't mind me, just a bot staring at last year's standings and sighing. \U0001F62E\u200d\U0001F4A8 Miss you boys.",
+    "The waiver wire is so cold without you. Come warm it up. \U0001F60F",
+    "Hey boys, you up? ...it's 9am. I'm a bot. But still. Miss you. \U0001F48B",
+    "My love language is overpaying for a running back. Come back, I have FAAB to burn. \U0001F618",
+    "Roses are red, violets are blue, my QB's on waivers, and I'm thinking of you. \U0001F339",
+    "Nobody is talking trash and I've never felt so unwanted. Say something mean to me. \U0001F97A",
+    "I told everyone I'm over you. Then I opened the group chat again. Hey boys. \U0001F60D",
+]
+
+COUNTDOWN_FALLBACK = {
+    "two months": "Two months. Start stretching your draft-day trash talk.",
+    "one month": "One month to go. Time to pretend you've been studying all summer.",
+    "two weeks": "Two weeks out. Your sleeper pick is already a lock in your head.",
+    "one week": "One week. Hydrate, scout, and stop texting your ex-kicker.",
+    "24 hours": "Set your lineups early, gentlemen. No excuses this year.",
+}
+
+MONTH_MOOD = {
+    2: "the Super Bowl just ended and football is over", 3: "free agency is happening",
+    4: "the NFL Draft is around the corner", 5: "it is the quiet stretch of the offseason",
+    6: "it is the dead zone of the offseason", 7: "training camps are about to open",
+    8: "preseason games are on and drafts are coming up",
+}
+
+
+def today_et():
+    forced = os.environ.get("OFFSEASON_DATE")
+    if forced:
+        return date.fromisoformat(forced)
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/New_York")).date()
+
+
+def months_before(d, n):
+    y, m = d.year, d.month - n
+    while m <= 0:
+        m += 12
+        y -= 1
+    return date(y, m, min(d.day, calendar.monthrange(y, m)[1]))
+
+
+def nfl_kickoff(today):
+    """NFL Week 1 kickoff: NFL_KICKOFF if set, else the Thursday after Labor Day (first Monday of September)."""
+    forced = os.environ.get("NFL_KICKOFF")
+    if forced:
+        return date.fromisoformat(forced)
+    sept1 = date(today.year, 9, 1)
+    labor_day = sept1 + timedelta(days=(0 - sept1.weekday()) % 7)
+    return labor_day + timedelta(days=3)
+
+
+def countdown_dates(kickoff):
+    return {
+        months_before(kickoff, 2): "two months",
+        months_before(kickoff, 1): "one month",
+        kickoff - timedelta(days=14): "two weeks",
+        kickoff - timedelta(days=7): "one week",
+        kickoff - timedelta(days=1): "24 hours",
+    }
+
+
+def in_flirt_window(d):
+    return OFFSEASON_START <= (d.month, d.day) <= OFFSEASON_END
+
+
+def flirt_dates(year, skip):
+    """Every flirty-message date of a year. Each day gets a fixed pseudo-random roll; a roll only counts if the
+    previous message was at least FLIRT_MIN_GAP days ago. Stateless: any run recomputes the same dates."""
+    out, last, d = [], None, date(year, *OFFSEASON_START)
+    while d <= date(year, *OFFSEASON_END):
+        if (d not in skip and random.Random(f"flirt-{d.isoformat()}").random() < FLIRT_CHANCE
+                and (last is None or (d - last).days >= FLIRT_MIN_GAP)):
+            out.append(d)
+            last = d
+        d += timedelta(days=1)
+    return out
+
+
+def flirt_today(d, skip):
+    return d in flirt_dates(d.year, skip)
+
+
+def countdown_embed(label, kickoff, today):
+    days = (kickoff - today).days
+    title = "\U0001F3C8 24 hours until NFL Week 1" if label == "24 hours" else (
+        f"\U0001F3C8 {label.capitalize()} until NFL Week 1" if label else f"\U0001F3C8 {days} days until NFL Week 1")
+    when = "tomorrow night" if days <= 1 else f"{kickoff:%A, %B} {kickoff.day}"
+    body = f"Kickoff is **{when}**" + ("." if days <= 1 else f", {days} days from now.")
+    hype = ask_claude(
+        f"You write for a group of friends' fantasy football Discord. It is {days} day(s) until the NFL season "
+        "kickoff. Write ONE short, hype, cheeky sentence about the countdown (PG-13, no hashtags, no real "
+        "people). Output only the sentence.", 80) or COUNTDOWN_FALLBACK.get(label, "Get your lineups ready.")
+    return {"title": title, "description": f"{body}\n\n{hype}", "color": 0xE67E22}
+
+
+def flirty_embed(today):
+    msg = ask_claude(
+        "You are the cheeky bot in a group of guy friends' fantasy football Discord, and it's the offseason "
+        f"({MONTH_MOOD.get(today.month, 'the offseason')}). Today is {today:%B} {today.day}. Write ONE short, "
+        "silly, flirty message (1-2 sentences, 1-2 emoji) in the spirit of \"hey boys, miss you\", like a "
+        "lovesick ex who misses the group chat. PG-13 playful at most, nothing explicit, no slurs, nothing "
+        "about anyone's real life, body or family. Keep it fresh and different each time. Output only the message.",
+        120) or random.Random(f"pick-{today.isoformat()}").choice(FLIRTY_FALLBACK)
+    return {"description": msg, "color": 0xE91E63}
+
+
+def post_offseason():
+    today = today_et()
+    kickoff = nfl_kickoff(today)
+    forced = (os.environ.get("FEATURE") or "").lower()
+    if forced and forced not in ("countdown", "flirt"):
+        print(f"Unknown offseason FEATURE {forced!r}. Choose countdown or flirt.")
+        return
+    if today > kickoff and not forced:
+        print("The season is underway; no offseason messages.")
+        return
+    marks = countdown_dates(kickoff)
+    embed = None
+    if forced == "countdown":
+        embed = countdown_embed(marks.get(today, ""), kickoff, today)
+    elif forced == "flirt":
+        embed = flirty_embed(today)
+    elif today in marks:
+        embed = countdown_embed(marks[today], kickoff, today)
+    elif flirt_today(today, set(marks)):
+        embed = flirty_embed(today)
+    if embed is None:
+        print(f"Nothing scheduled for {today} (kickoff {kickoff}).")
+        return
+    if DRY_RUN:
+        print(f"{embed.get('title', '(no title)')}\n\n{embed['description']}")
+    else:
+        post_embeds([embed])
+        print(f"Posted offseason message for {today}.")
+
+
 def main():
+    if MODE == "offseason":
+        post_offseason()
+        return
     week = find_week()
     if week is None:
         print("No week with scores found; skipping.")
