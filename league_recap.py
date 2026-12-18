@@ -56,6 +56,40 @@ def load_teams():
     return names, rosters
 
 
+def abbreviate(name, limit=20):
+    """Names of `limit`+ characters become the first letter of each word, keeping the name's punctuation:
+    'Two Joes, One Crutch' -> 'TJ, OC'; a lone symbol such as '&' stays as is."""
+    if len(name) < limit:
+        return name
+    out = ""
+    for tok in name.split():
+        alnum = [i for i, ch in enumerate(tok) if ch.isalnum()]
+        if not alnum:
+            out = out.rstrip() + " " + tok + " "
+            continue
+        first, last = alnum[0], alnum[-1]
+        trail = tok[last + 1:]
+        out += tok[:first] + tok[first].upper() + trail
+        if trail:
+            out += " "
+    return " ".join(out.split()) or name
+
+
+def abbreviate_names(names):
+    """-> (short names by roster id, key line). A name whose abbreviation would clash keeps its full name."""
+    taken = {n for n in names.values() if len(n) < 20}
+    out, spelled = {}, []
+    for r, n in names.items():
+        ab = abbreviate(n)
+        if ab != n and ab not in taken:
+            taken.add(ab)
+            out[r] = ab
+            spelled.append(f"{ab} = {n}")
+        else:
+            out[r] = n
+    return out, " \u00b7 ".join(spelled)
+
+
 # Used when no ANTHROPIC_API_KEY is set, or if the API call fails.
 FALLBACK_BLURBS = [
     "{w} came out swinging and left everyone else feeling inadequate. {l}, meanwhile, "
@@ -218,12 +252,14 @@ def build_recap(week):
     last_reg_week = min(week, playoff_start - 1)  # regular-season games only
     standings = seed_teams(rosters, head_to_head_games(last_reg_week), names)
 
+    short_names, key = abbreviate_names(names)
+
     def standing_line(seed, r):
         s = r["settings"]
         record = f"{s.get('wins', 0)}-{s.get('losses', 0)}"
         if s.get("ties"):
             record += f"-{s['ties']}"
-        return f"{seed}. {names[r['roster_id']]} ({record}, {total_pts(r):.1f} PF)"
+        return f"{seed}. {short_names[r['roster_id']]} ({record}, {total_pts(r):.1f} PF)"
 
     lines = [paragraph, "", blurb, "", "**🏆 Seeking the Mikki**"]
     for i, r in enumerate(standings[:PLAYOFF_SPOTS], 1):
@@ -233,6 +269,8 @@ def build_recap(week):
     for i, r in enumerate(standings[PLAYOFF_SPOTS:], PLAYOFF_SPOTS + 1):
         lines.append(standing_line(i, r))
 
+    if key:
+        lines += ["", f"*{key}*"]
     return "\n".join(lines)
 
 
@@ -1216,18 +1254,16 @@ def feat_tally(week, names, rids, last_reg):
     by_week = defaultdict(dict)
     for wk, a, b, pa, pb in games:
         by_week[wk][a], by_week[wk][b] = pa, pb
-    wins, weenies, log = defaultdict(int), defaultdict(int), []
+    wins, weenies = defaultdict(int), defaultdict(int)
     for wk in sorted(by_week):
         sc = by_week[wk]
-        top, low = max(sc, key=sc.get), min(sc, key=sc.get)
-        wins[top] += 1
-        weenies[low] += 1
-        log.append(f"**Wk {wk}** \U0001F3C6 {short(names[top], 18)} {sc[top]:.1f} \u00b7 "
-                   f"\U0001F32D {short(names[low], 18)} {sc[low]:.1f}")
-    order = sorted(rids, key=lambda r: (-wins[r], weenies[r], names[r]))
+        wins[max(sc, key=sc.get)] += 1
+        weenies[min(sc, key=sc.get)] += 1
+    order = sorted(rids, key=lambda r: (-(wins[r] - weenies[r]), -wins[r], weenies[r], names[r]))
     lines = []
     for i, r in enumerate(order, 1):
-        lines.append(f"{i}. **{short(names[r], 26)}** \u00b7 \U0001F3C6 {wins[r]} \u00b7 \U0001F32D {weenies[r]}")
+        net = wins[r] - weenies[r]
+        lines.append(f"{i}. **{short(names[r], 26)}** \u00b7 \U0001F3C6 {wins[r]} \u00b7 \U0001F32D {weenies[r]} \u00b7 net {('%+d' % net) if net else '0'}")
     def leaders(counts):
         top = max(counts[r] for r in rids)
         return " & ".join(f"**{names[r]}**" for r in rids if counts[r] == top), top
@@ -1236,7 +1272,13 @@ def feat_tally(week, names, rids, last_reg):
     lwn, twn = leaders(weenies)
     head = (f"\U0001F3C6 Most Winners: {lw} ({tw})\n"
             f"\U0001F32D Most Weenies: {lwn} ({twn})")
-    body = f"{head}\n\n{lst('Winners and Weenies so far', lines)}\n\n**Week by week**\n" + "\n".join(log)
+
+    singles = [(pa, wk, a) for wk, a, b, pa, pb in games] + [(pb, wk, b) for wk, a, b, pa, pb in games]
+    hi, lo = max(singles), min(singles)
+    extremes = (f"\U0001F4C8 **Highest score:** {names[hi[2]]} \u00b7 {hi[0]:.1f} (wk {hi[1]})\n"
+                f"\U0001F4C9 **Lowest score:** {names[lo[2]]} \u00b7 {lo[0]:.1f} (wk {lo[1]})")
+    body = (f"{head}\n\n{lst('Winners \u00b7 Weenies \u00b7 net (Winners minus Weenies)', lines)}"
+            f"\n\n{extremes}")
     return "Winners & Weenies Tally", body, plain(lines)
 
 
@@ -1597,9 +1639,13 @@ def post_insight(week, last_reg_week):
     if not feature:
         print(f"No insight planned for week {week}; skipping.")
         return
-    names, rosters = load_teams()
+    full_names, rosters = load_teams()
+    names, key = abbreviate_names(full_names)
     rids = [r["roster_id"] for r in rosters]
     title, body, facts = FEATURES[feature](week, names, rids, last_reg_week)
+    if key:
+        body += f"\n\n*{key}*"
+        facts += f"\n({key})"
     quip = commentary(title, facts)
     if quip:
         body += f"\n\n{quip}"
